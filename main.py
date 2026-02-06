@@ -18,10 +18,25 @@ DEFAULT_PORT = 80
 DEFAULT_TIMEOUT = 3
 DEFAULT_UDP_PORT = 21324
 DEFAULT_COLOR = [255, 255, 255]
+TURN_ON_INTERVAL_MS = 300
+TURN_OFF_INTERVAL_MS = 2000
+ANIMATION_TICK_MS = 50
 
 
 def http_json(url, timeout):
     req = urllib.request.Request(url)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def http_post_json(url, payload, timeout):
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -43,12 +58,20 @@ class WledGui(tk.Tk):
         self.on_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Not connected")
 
-        self._update_lock = threading.Lock()
-        self._pending_update = None
         self._sock = None
         self._devices = []
+        self._connected_ip = None
+        self._connected_port = None
+        self._saved_mode_ip = None
+        self._saved_mode_state = None
+        self._led_levels = []
+        self._target_lit = set()
+        self._should_turn_on = []
+        self._should_turn_off = []
+        self._anim_after_id = None
 
         self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_ui(self):
         pad = {"padx": 10, "pady": 6}
@@ -94,6 +117,9 @@ class WledGui(tk.Tk):
 
         ttk.Button(conn_frame, text="Connect", command=self.connect).grid(
             row=0, column=6, sticky="e", **pad
+        )
+        ttk.Button(conn_frame, text="Disconnect", command=self.disconnect).grid(
+            row=1, column=6, sticky="e", **pad
         )
 
         status_frame = ttk.Frame(right)
@@ -153,9 +179,32 @@ class WledGui(tk.Tk):
         if not ip:
             self.status_var.set("Enter IP")
             return
+        current_port = int(self.port_var.get())
+        if self._connected_ip == ip and self._connected_port == current_port:
+            self.status_var.set("Already connected")
+            return
+        if self._connected_ip:
+            self.disconnect(show_status=False)
+        self._save_current_mode(ip)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._connected_ip = ip
+        self._connected_port = current_port
         self.status_var.set("UDP ready (enable Receive UDP Realtime in WLED Sync settings)")
         self._load_led_count(ip)
+
+    def disconnect(self, show_status=True):
+        restored = self._restore_previous_mode()
+        self._cancel_animation_jobs()
+        self._led_levels = []
+        self._target_lit = set()
+        self._should_turn_on = []
+        self._should_turn_off = []
+        self._teardown_connection()
+        if show_status:
+            if restored:
+                self.status_var.set("Disconnected: previous mode restored")
+            else:
+                self.status_var.set("Disconnected")
 
     def apply_manual_total(self):
         manual = self.manual_total_var.get()
@@ -229,7 +278,7 @@ class WledGui(tk.Tk):
         name, ip, port = self._devices[idx]
         self.ip_var.set(ip)
         self.port_var.set(port)
-        self.connect()
+        self.status_var.set("Device selected. Press Connect")
 
     def _load_led_count(self, ip):
         try:
@@ -262,69 +311,178 @@ class WledGui(tk.Tk):
 
     def _on_lit_change(self, _val):
         self.lit_count_var.set(int(float(self.lit_scale.get())))
-        self._schedule_update()
+        self._apply_segment()
 
     def _on_pos_change(self, _val):
         self.pos_var.set(int(float(self.pos_scale.get())))
-        self._schedule_update()
-
-    def _schedule_update(self):
-        with self._update_lock:
-            if self._pending_update is not None:
-                self.after_cancel(self._pending_update)
-            self._pending_update = self.after(120, self._apply_segment)
+        self._apply_segment()
 
     def _apply_segment(self):
-        with self._update_lock:
-            self._pending_update = None
         total = self.total_leds_var.get()
         if total <= 0:
             return
+        self._ensure_led_levels_size(total)
         lit = max(0, min(self.lit_count_var.get(), total))
         pos = max(0, min(self.pos_var.get(), 100))
         start = 0
         if total > lit:
             start = int(round((total - lit) * (pos / 100.0)))
         stop = start + lit
-        if lit <= 0:
-            self._send_blackout()
-            return
-        self._send_drgb_frame(total, start, stop)
+        self._target_lit = set(range(start, stop))
+        self._refresh_pending_arrays(total)
+        self._animate_segment(total)
 
     def _send_blackout(self):
         total = self.total_leds_var.get()
         if total <= 0:
             return
-        self._send_drgb_frame(total, 0, 0)
+        self._ensure_led_levels_size(total)
+        self._target_lit = set()
+        self._refresh_pending_arrays(total)
+        self._animate_segment(total)
+
+    def _cancel_animation_jobs(self):
+        if self._anim_after_id is not None:
+            self.after_cancel(self._anim_after_id)
+            self._anim_after_id = None
+
+    def _ensure_led_levels_size(self, total):
+        if len(self._led_levels) < total:
+            self._led_levels.extend([0.0] * (total - len(self._led_levels)))
+        elif len(self._led_levels) > total:
+            self._led_levels = self._led_levels[:total]
+
+    def _refresh_pending_arrays(self, total):
+        on_pending = []
+        off_pending = []
+        for idx in range(total):
+            level = self._led_levels[idx]
+            if idx in self._target_lit:
+                if level < 1.0:
+                    on_pending.append(idx)
+            else:
+                if level > 0.0:
+                    off_pending.append(idx)
+        self._should_turn_on = on_pending
+        self._should_turn_off = off_pending
+
+    def _animate_segment(self, total):
+        self._cancel_animation_jobs()
+        self._animate_step(total)
+
+    def _animate_step(self, total):
+        self._ensure_led_levels_size(total)
+        if total <= 0:
+            self._anim_after_id = None
+            return
+        on_step = ANIMATION_TICK_MS / float(TURN_ON_INTERVAL_MS)
+        off_step = ANIMATION_TICK_MS / float(TURN_OFF_INTERVAL_MS)
+
+        changed = False
+        for idx in self._should_turn_on:
+            new_level = min(1.0, self._led_levels[idx] + on_step)
+            if new_level != self._led_levels[idx]:
+                self._led_levels[idx] = new_level
+                changed = True
+        for idx in self._should_turn_off:
+            new_level = max(0.0, self._led_levels[idx] - off_step)
+            if new_level != self._led_levels[idx]:
+                self._led_levels[idx] = new_level
+                changed = True
+
+        if changed:
+            self._send_drgb_frame_levels(total, self._led_levels[:total])
+
+        self._refresh_pending_arrays(total)
+        if self._should_turn_on or self._should_turn_off:
+            self._anim_after_id = self.after(ANIMATION_TICK_MS, lambda: self._animate_step(total))
+        else:
+            self._anim_after_id = None
 
     def _send_drgb_frame(self, total, start, stop):
         if total > 490:
             self.status_var.set("DRGB limit is 490 LEDs (use DNRGB if needed)")
             return
+        levels = [0.0] * total
+        for i in range(start, stop):
+            if 0 <= i < total:
+                levels[i] = 1.0
+        self._send_drgb_frame_levels(total, levels)
 
-        def build_packet():
-            # Byte0: protocol (2 = DRGB), Byte1: timeout seconds
+    def _send_drgb_frame_levels(self, total, levels):
+        if total > 490:
+            self.status_var.set("DRGB limit is 490 LEDs (use DNRGB if needed)")
+            return
+
+        try:
+            if self._sock is None:
+                self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            ip = self._connected_ip or self.ip_var.get().strip()
+            port = int(self.udp_port_var.get())
             pkt = bytearray([2, 2])
             for i in range(total):
-                if start <= i < stop:
-                    pkt.extend(DEFAULT_COLOR)
-                else:
-                    pkt.extend([0, 0, 0])
-            return pkt
+                level = levels[i] if i < len(levels) else 0.0
+                level = max(0.0, min(1.0, level))
+                pkt.extend(
+                    [
+                        int(DEFAULT_COLOR[0] * level),
+                        int(DEFAULT_COLOR[1] * level),
+                        int(DEFAULT_COLOR[2] * level),
+                    ]
+                )
+            self._sock.sendto(pkt, (ip, port))
+            self.status_var.set("OK")
+        except Exception as e:
+            self.status_var.set(f"Send failed: {e}")
 
-        def worker():
+    def _save_current_mode(self, ip):
+        self._saved_mode_ip = None
+        self._saved_mode_state = None
+        try:
+            state = http_json(self._http_url(ip, "/json/state"), self.timeout_var.get())
+            payload = self._build_restore_payload(state)
+            if payload:
+                self._saved_mode_ip = ip
+                self._saved_mode_state = payload
+        except Exception as e:
+            self.status_var.set(f"Mode save failed: {e}")
+
+    def _build_restore_payload(self, state):
+        if not isinstance(state, dict):
+            return None
+        payload = {}
+        for key in ("on", "bri", "transition", "ps", "pl", "mainseg", "seg", "nl", "lor", "live"):
+            if key in state:
+                payload[key] = state[key]
+        return payload if payload else None
+
+    def _restore_previous_mode(self):
+        ip = self._saved_mode_ip
+        state = self._saved_mode_state
+        self._saved_mode_ip = None
+        self._saved_mode_state = None
+        if not ip or not state:
+            return False
+        try:
+            http_post_json(self._http_url(ip, "/json/state"), state, self.timeout_var.get())
+            return True
+        except Exception as e:
+            self.status_var.set(f"Mode restore failed: {e}")
+            return False
+
+    def _teardown_connection(self):
+        if self._sock is not None:
             try:
-                if self._sock is None:
-                    self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                ip = self.ip_var.get().strip()
-                port = int(self.udp_port_var.get())
-                packet = build_packet()
-                self._sock.sendto(packet, (ip, port))
-                self.status_var.set("OK")
-            except Exception as e:
-                self.status_var.set(f"Send failed: {e}")
+                self._sock.close()
+            except Exception:
+                pass
+        self._sock = None
+        self._connected_ip = None
+        self._connected_port = None
 
-        threading.Thread(target=worker, daemon=True).start()
+    def _on_close(self):
+        self.disconnect(show_status=False)
+        self.destroy()
 
 
 if __name__ == "__main__":
