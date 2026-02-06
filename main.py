@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+import json
+import threading
+import socket
+import time
+import urllib.request
+import tkinter as tk
+from tkinter import ttk
+
+try:
+    from zeroconf import Zeroconf, ServiceBrowser, ServiceListener
+except Exception:
+    Zeroconf = None
+    ServiceBrowser = None
+    ServiceListener = object
+
+DEFAULT_PORT = 80
+DEFAULT_TIMEOUT = 3
+DEFAULT_UDP_PORT = 21324
+DEFAULT_COLOR = [255, 255, 255]
+
+
+def http_json(url, timeout):
+    req = urllib.request.Request(url)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+class WledGui(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("WLED Control")
+        self.geometry("520x360")
+
+        self.ip_var = tk.StringVar(value="")
+        self.port_var = tk.IntVar(value=DEFAULT_PORT)
+        self.timeout_var = tk.DoubleVar(value=DEFAULT_TIMEOUT)
+        self.udp_port_var = tk.IntVar(value=DEFAULT_UDP_PORT)
+        self.total_leds_var = tk.IntVar(value=0)
+        self.manual_total_var = tk.IntVar(value=0)
+        self.lit_count_var = tk.IntVar(value=0)
+        self.pos_var = tk.IntVar(value=0)
+        self.on_var = tk.BooleanVar(value=False)
+        self.status_var = tk.StringVar(value="Not connected")
+
+        self._update_lock = threading.Lock()
+        self._pending_update = None
+        self._sock = None
+        self._devices = []
+
+        self._build_ui()
+
+    def _build_ui(self):
+        pad = {"padx": 10, "pady": 6}
+
+        root = ttk.Frame(self)
+        root.pack(fill="both", expand=True, **pad)
+
+        left = ttk.LabelFrame(root, text="Devices")
+        left.grid(row=0, column=0, sticky="nsw", padx=(0, 10))
+        right = ttk.Frame(root)
+        right.grid(row=0, column=1, sticky="nsew")
+        root.columnconfigure(1, weight=1)
+        root.rowconfigure(0, weight=1)
+
+        self.device_list = tk.Listbox(left, height=12, width=26)
+        self.device_list.pack(fill="y", padx=8, pady=8)
+        self.device_list.bind("<<ListboxSelect>>", self._on_device_select)
+
+        ttk.Button(left, text="Scan", command=self.scan_devices).pack(padx=8, pady=(0, 8))
+
+        conn_frame = ttk.LabelFrame(right, text="Connection")
+        conn_frame.pack(fill="x", **pad)
+
+        ttk.Label(conn_frame, text="IP").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Entry(conn_frame, textvariable=self.ip_var, width=18).grid(
+            row=0, column=1, sticky="w", **pad
+        )
+
+        ttk.Label(conn_frame, text="Port").grid(row=0, column=2, sticky="w", **pad)
+        ttk.Entry(conn_frame, textvariable=self.port_var, width=6).grid(
+            row=0, column=3, sticky="w", **pad
+        )
+
+        ttk.Label(conn_frame, text="Timeout (s)").grid(row=0, column=4, sticky="w", **pad)
+        ttk.Entry(conn_frame, textvariable=self.timeout_var, width=6).grid(
+            row=0, column=5, sticky="w", **pad
+        )
+
+        ttk.Label(conn_frame, text="UDP Port").grid(row=1, column=0, sticky="w", **pad)
+        ttk.Entry(conn_frame, textvariable=self.udp_port_var, width=8).grid(
+            row=1, column=1, sticky="w", **pad
+        )
+
+        ttk.Button(conn_frame, text="Connect", command=self.connect).grid(
+            row=0, column=6, sticky="e", **pad
+        )
+
+        status_frame = ttk.Frame(right)
+        status_frame.pack(fill="x", **pad)
+        ttk.Label(status_frame, text="Status:").pack(side="left")
+        ttk.Label(status_frame, textvariable=self.status_var).pack(side="left", padx=8)
+
+        info_frame = ttk.LabelFrame(right, text="LED Info")
+        info_frame.pack(fill="x", **pad)
+        ttk.Label(info_frame, text="Total LEDs:").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Label(info_frame, textvariable=self.total_leds_var).grid(
+            row=0, column=1, sticky="w", **pad
+        )
+
+        ttk.Label(info_frame, text="Manual Total:").grid(row=1, column=0, sticky="w", **pad)
+        ttk.Entry(info_frame, textvariable=self.manual_total_var, width=8).grid(
+            row=1, column=1, sticky="w", **pad
+        )
+        ttk.Button(info_frame, text="Apply", command=self.apply_manual_total).grid(
+            row=1, column=2, sticky="w", **pad
+        )
+
+        control_frame = ttk.LabelFrame(right, text="Control")
+        control_frame.pack(fill="x", **pad)
+
+        self.on_btn = ttk.Checkbutton(
+            control_frame, text="Power", variable=self.on_var, command=self.toggle_power
+        )
+        self.on_btn.grid(row=0, column=0, sticky="w", **pad)
+
+        ttk.Label(control_frame, text="Lit LEDs:").grid(row=1, column=0, sticky="w", **pad)
+        self.lit_scale = ttk.Scale(
+            control_frame, from_=0, to=1, orient="horizontal", command=self._on_lit_change
+        )
+        self.lit_scale.grid(row=1, column=1, sticky="ew", **pad)
+        self.lit_value_label = ttk.Label(control_frame, textvariable=self.lit_count_var)
+        self.lit_value_label.grid(row=1, column=2, sticky="w", **pad)
+
+        ttk.Label(control_frame, text="Position (0-100%):").grid(
+            row=2, column=0, sticky="w", **pad
+        )
+        self.pos_scale = ttk.Scale(
+            control_frame, from_=0, to=100, orient="horizontal", command=self._on_pos_change
+        )
+        self.pos_scale.grid(row=2, column=1, sticky="ew", **pad)
+        self.pos_value_label = ttk.Label(control_frame, textvariable=self.pos_var)
+        self.pos_value_label.grid(row=2, column=2, sticky="w", **pad)
+
+        control_frame.columnconfigure(1, weight=1)
+
+    def _http_url(self, ip, path):
+        port = self.port_var.get()
+        return f"http://{ip}:{port}{path}"
+
+    def connect(self):
+        ip = self.ip_var.get().strip()
+        if not ip:
+            self.status_var.set("Enter IP")
+            return
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.status_var.set("UDP ready (enable Receive UDP Realtime in WLED Sync settings)")
+        self._load_led_count(ip)
+
+    def apply_manual_total(self):
+        manual = self.manual_total_var.get()
+        if manual <= 0:
+            self.status_var.set("Manual total must be > 0")
+            return
+        self.total_leds_var.set(int(manual))
+        if self.lit_count_var.get() == 0:
+            self.lit_count_var.set(max(1, int(manual * 0.1)))
+        self._configure_scales()
+        self.status_var.set(f"Manual total applied: {manual}")
+
+    def scan_devices(self):
+        self.device_list.delete(0, tk.END)
+        self._devices = []
+
+        def worker():
+            try:
+                if Zeroconf is None:
+                    self.status_var.set("mDNS not available. Install: pip install zeroconf")
+                    return
+
+                self.status_var.set("Scanning via mDNS...")
+                found = []
+                seen = set()
+
+                class Listener(ServiceListener):
+                    def add_service(self, zc, service_type, name):
+                        info = zc.get_service_info(service_type, name, timeout=1500)
+                        if not info:
+                            return
+                        if not info.addresses:
+                            return
+                        ip = socket.inet_ntoa(info.addresses[0])
+                        port = info.port or 80
+                        disp = name.split("._")[0] if "._" in name else name
+                        key = (ip, port)
+                        if key in seen:
+                            return
+                        seen.add(key)
+                        found.append((disp, ip, port))
+
+                zc = Zeroconf()
+                _browser = ServiceBrowser(zc, "_wled._tcp.local.", Listener())
+                time.sleep(3)
+                zc.close()
+
+                self._devices = found
+                self._render_devices()
+                self.status_var.set(f"Scan done: {len(found)} device(s)")
+            except Exception as e:
+                self.status_var.set(f"Scan failed: {e}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _render_devices(self):
+        def ui():
+            for name, ip, port in self._devices:
+                self.device_list.insert(tk.END, f"{name} ({ip}:{port})")
+            if not self._devices:
+                self.device_list.insert(tk.END, "No devices found")
+        self.after(0, ui)
+
+    def _on_device_select(self, _evt):
+        sel = self.device_list.curselection()
+        if not sel:
+            return
+        idx = sel[0]
+        if idx >= len(self._devices):
+            return
+        name, ip, port = self._devices[idx]
+        self.ip_var.set(ip)
+        self.port_var.set(port)
+        self.connect()
+
+    def _load_led_count(self, ip):
+        try:
+            info = http_json(self._http_url(ip, "/json/info"), self.timeout_var.get())
+            leds = info.get("leds", {}) if isinstance(info, dict) else {}
+            count = leds.get("count")
+            if not isinstance(count, int) or count <= 0:
+                raise ValueError(f"LED count not found (count={count})")
+            self.total_leds_var.set(int(count))
+            self.manual_total_var.set(int(count))
+            if self.lit_count_var.get() == 0:
+                self.lit_count_var.set(max(1, int(count * 0.1)))
+            self._configure_scales()
+            self.status_var.set(f"Connected (total LEDs: {count})")
+        except Exception as e:
+            self.status_var.set(f"LED read failed: {e}")
+
+    def _configure_scales(self):
+        total = max(1, self.total_leds_var.get())
+        self.lit_scale.configure(to=total)
+        self.lit_scale.set(min(self.lit_count_var.get(), total))
+        self.pos_scale.set(self.pos_var.get())
+
+    def sync_state(self):
+        return
+
+    def toggle_power(self):
+        if not self.on_var.get():
+            self._send_blackout()
+
+    def _on_lit_change(self, _val):
+        self.lit_count_var.set(int(float(self.lit_scale.get())))
+        self._schedule_update()
+
+    def _on_pos_change(self, _val):
+        self.pos_var.set(int(float(self.pos_scale.get())))
+        self._schedule_update()
+
+    def _schedule_update(self):
+        with self._update_lock:
+            if self._pending_update is not None:
+                self.after_cancel(self._pending_update)
+            self._pending_update = self.after(120, self._apply_segment)
+
+    def _apply_segment(self):
+        with self._update_lock:
+            self._pending_update = None
+        total = self.total_leds_var.get()
+        if total <= 0:
+            return
+        lit = max(0, min(self.lit_count_var.get(), total))
+        pos = max(0, min(self.pos_var.get(), 100))
+        start = 0
+        if total > lit:
+            start = int(round((total - lit) * (pos / 100.0)))
+        stop = start + lit
+        if lit <= 0:
+            self._send_blackout()
+            return
+        self._send_drgb_frame(total, start, stop)
+
+    def _send_blackout(self):
+        total = self.total_leds_var.get()
+        if total <= 0:
+            return
+        self._send_drgb_frame(total, 0, 0)
+
+    def _send_drgb_frame(self, total, start, stop):
+        if total > 490:
+            self.status_var.set("DRGB limit is 490 LEDs (use DNRGB if needed)")
+            return
+
+        def build_packet():
+            # Byte0: protocol (2 = DRGB), Byte1: timeout seconds
+            pkt = bytearray([2, 2])
+            for i in range(total):
+                if start <= i < stop:
+                    pkt.extend(DEFAULT_COLOR)
+                else:
+                    pkt.extend([0, 0, 0])
+            return pkt
+
+        def worker():
+            try:
+                if self._sock is None:
+                    self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                ip = self.ip_var.get().strip()
+                port = int(self.udp_port_var.get())
+                packet = build_packet()
+                self._sock.sendto(packet, (ip, port))
+                self.status_var.set("OK")
+            except Exception as e:
+                self.status_var.set(f"Send failed: {e}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+if __name__ == "__main__":
+    app = WledGui()
+    app.mainloop()
