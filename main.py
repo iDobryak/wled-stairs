@@ -26,6 +26,18 @@ def http_json(url, timeout):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def http_post_json(url, payload, timeout):
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 class WledGui(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -47,8 +59,12 @@ class WledGui(tk.Tk):
         self._pending_update = None
         self._sock = None
         self._devices = []
+        self._connected_ip = None
+        self._saved_mode_ip = None
+        self._saved_mode_state = None
 
         self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_ui(self):
         pad = {"padx": 10, "pady": 6}
@@ -94,6 +110,9 @@ class WledGui(tk.Tk):
 
         ttk.Button(conn_frame, text="Connect", command=self.connect).grid(
             row=0, column=6, sticky="e", **pad
+        )
+        ttk.Button(conn_frame, text="Disconnect", command=self.disconnect).grid(
+            row=1, column=6, sticky="e", **pad
         )
 
         status_frame = ttk.Frame(right)
@@ -153,9 +172,22 @@ class WledGui(tk.Tk):
         if not ip:
             self.status_var.set("Enter IP")
             return
+        if self._connected_ip:
+            self.disconnect(show_status=False)
+        self._save_current_mode(ip)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._connected_ip = ip
         self.status_var.set("UDP ready (enable Receive UDP Realtime in WLED Sync settings)")
         self._load_led_count(ip)
+
+    def disconnect(self, show_status=True):
+        restored = self._restore_previous_mode()
+        self._teardown_connection()
+        if show_status:
+            if restored:
+                self.status_var.set("Disconnected: previous mode restored")
+            else:
+                self.status_var.set("Disconnected")
 
     def apply_manual_total(self):
         manual = self.manual_total_var.get()
@@ -316,7 +348,7 @@ class WledGui(tk.Tk):
             try:
                 if self._sock is None:
                     self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                ip = self.ip_var.get().strip()
+                ip = self._connected_ip or self.ip_var.get().strip()
                 port = int(self.udp_port_var.get())
                 packet = build_packet()
                 self._sock.sendto(packet, (ip, port))
@@ -325,6 +357,54 @@ class WledGui(tk.Tk):
                 self.status_var.set(f"Send failed: {e}")
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _save_current_mode(self, ip):
+        self._saved_mode_ip = None
+        self._saved_mode_state = None
+        try:
+            state = http_json(self._http_url(ip, "/json/state"), self.timeout_var.get())
+            payload = self._build_restore_payload(state)
+            if payload:
+                self._saved_mode_ip = ip
+                self._saved_mode_state = payload
+        except Exception as e:
+            self.status_var.set(f"Mode save failed: {e}")
+
+    def _build_restore_payload(self, state):
+        if not isinstance(state, dict):
+            return None
+        payload = {}
+        for key in ("on", "bri", "transition", "ps", "pl", "mainseg", "seg", "nl", "lor", "live"):
+            if key in state:
+                payload[key] = state[key]
+        return payload if payload else None
+
+    def _restore_previous_mode(self):
+        ip = self._saved_mode_ip
+        state = self._saved_mode_state
+        self._saved_mode_ip = None
+        self._saved_mode_state = None
+        if not ip or not state:
+            return False
+        try:
+            http_post_json(self._http_url(ip, "/json/state"), state, self.timeout_var.get())
+            return True
+        except Exception as e:
+            self.status_var.set(f"Mode restore failed: {e}")
+            return False
+
+    def _teardown_connection(self):
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+        self._sock = None
+        self._connected_ip = None
+
+    def _on_close(self):
+        self.disconnect(show_status=False)
+        self.destroy()
 
 
 if __name__ == "__main__":
