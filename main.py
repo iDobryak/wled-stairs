@@ -20,6 +20,10 @@ TURN_ON_INTERVAL_MS = 300
 TURN_OFF_INTERVAL_MS = 2000
 ANIMATION_TICK_MS = 50
 DISCOVERY_DEBOUNCE_MS = 250
+WINDOW_WIDTH = 920
+WINDOW_HEIGHT = 420
+WINDOW_MIN_WIDTH = 820
+WINDOW_MIN_HEIGHT = 380
 
 
 def http_json(url, timeout):
@@ -58,7 +62,8 @@ class WledGui(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("WLED Control")
-        self.geometry("520x320")
+        self.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
+        self.minsize(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
 
         self.ip_var = tk.StringVar(value="")
         self.port_var = tk.IntVar(value=DEFAULT_PORT)
@@ -67,14 +72,15 @@ class WledGui(tk.Tk):
         self.total_leds_var = tk.IntVar(value=0)
         self.lit_count_var = tk.IntVar(value=0)
         self.pos_var = tk.IntVar(value=0)
-        self.on_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Listening for WLED via mDNS...")
+        self.discovery_var = tk.StringVar(value="Starting...")
+        self._advanced_params_open = False
+        self._advanced_params_btn_text = tk.StringVar(value="Additional parameters ▸")
 
         self._sock = None
         self._devices = []
         self._services_by_name = {}
         self._selected_device_key = None
-        self._suppress_select_event = False
         self._connected_ip = None
         self._connected_port = None
         self._saved_mode_ip = None
@@ -101,82 +107,99 @@ class WledGui(tk.Tk):
         root.pack(fill="both", expand=True, **pad)
 
         left = ttk.LabelFrame(root, text="Devices")
-        left.grid(row=0, column=0, sticky="nsw", padx=(0, 10))
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         right = ttk.Frame(root)
         right.grid(row=0, column=1, sticky="nsew")
-        root.columnconfigure(1, weight=1)
+        root.columnconfigure(0, weight=3, minsize=300)
+        root.columnconfigure(1, weight=2, minsize=420)
         root.rowconfigure(0, weight=1)
 
         self.device_list = tk.Listbox(left, height=12, width=26)
-        self.device_list.pack(fill="y", padx=8, pady=8)
-        self.device_list.bind("<<ListboxSelect>>", self._on_device_select)
+        self.device_list.pack(fill="both", expand=True, padx=8, pady=8)
+        self.device_list.bind("<ButtonRelease-1>", self._on_device_click)
+        self.device_list.bind("<Return>", self._on_device_activate_selected)
 
         conn_frame = ttk.LabelFrame(right, text="Connection")
         conn_frame.pack(fill="x", **pad)
+        conn_frame.columnconfigure(1, weight=1)
+        conn_frame.columnconfigure(2, weight=0)
 
         ttk.Label(conn_frame, text="IP").grid(row=0, column=0, sticky="w", **pad)
         ttk.Entry(conn_frame, textvariable=self.ip_var, width=18).grid(
-            row=0, column=1, sticky="w", **pad
+            row=0, column=1, sticky="ew", **pad
         )
 
-        ttk.Label(conn_frame, text="Port").grid(row=0, column=2, sticky="w", **pad)
-        ttk.Entry(conn_frame, textvariable=self.port_var, width=6).grid(
-            row=0, column=3, sticky="w", **pad
+        self.advanced_params_btn = ttk.Button(
+            conn_frame, textvariable=self._advanced_params_btn_text, command=self._toggle_advanced_params
+        )
+        self.advanced_params_btn.grid(row=0, column=2, sticky="e", **pad)
+
+        self.advanced_params_frame = ttk.Frame(conn_frame)
+        self.advanced_params_frame.columnconfigure(1, weight=1)
+        self.advanced_params_frame.columnconfigure(3, weight=1)
+        ttk.Label(self.advanced_params_frame, text="Port").grid(row=0, column=0, sticky="w", **pad)
+        self.port_entry = ttk.Entry(self.advanced_params_frame, textvariable=self.port_var, width=8)
+        self.port_entry.grid(
+            row=0, column=1, sticky="ew", **pad
+        )
+        ttk.Label(self.advanced_params_frame, text="Timeout (s)").grid(
+            row=0, column=2, sticky="w", **pad
+        )
+        self.timeout_entry = ttk.Entry(
+            self.advanced_params_frame, textvariable=self.timeout_var, width=8
+        )
+        self.timeout_entry.grid(
+            row=0, column=3, sticky="ew", **pad
+        )
+        ttk.Label(self.advanced_params_frame, text="UDP Port").grid(
+            row=1, column=0, sticky="w", **pad
+        )
+        self.udp_port_entry = ttk.Entry(
+            self.advanced_params_frame, textvariable=self.udp_port_var, width=8
+        )
+        self.udp_port_entry.grid(
+            row=1, column=1, sticky="ew", **pad
         )
 
-        ttk.Label(conn_frame, text="Timeout (s)").grid(row=0, column=4, sticky="w", **pad)
-        ttk.Entry(conn_frame, textvariable=self.timeout_var, width=6).grid(
-            row=0, column=5, sticky="w", **pad
+        summary_frame = ttk.Frame(right)
+        summary_frame.pack(fill="x", **pad)
+        summary_frame.columnconfigure(1, weight=1)
+        ttk.Label(summary_frame, text="Status:").grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            summary_frame, textvariable=self.status_var, anchor="w", width=28
+        ).grid(row=0, column=1, sticky="ew", padx=(4, 10))
+        ttk.Label(summary_frame, text="LEDs:").grid(row=0, column=2, sticky="w")
+        ttk.Label(summary_frame, textvariable=self.total_leds_var).grid(
+            row=0, column=3, sticky="w", padx=(4, 10)
         )
-
-        ttk.Label(conn_frame, text="UDP Port").grid(row=1, column=0, sticky="w", **pad)
-        ttk.Entry(conn_frame, textvariable=self.udp_port_var, width=8).grid(
-            row=1, column=1, sticky="w", **pad
-        )
-
-        ttk.Label(conn_frame, text="Discovery: live mDNS").grid(
-            row=1, column=2, columnspan=2, sticky="w", **pad
-        )
-
-        status_frame = ttk.Frame(right)
-        status_frame.pack(fill="x", **pad)
-        ttk.Label(status_frame, text="Status:").pack(side="left")
-        ttk.Label(status_frame, textvariable=self.status_var).pack(side="left", padx=8)
-
-        info_frame = ttk.LabelFrame(right, text="LED Info")
-        info_frame.pack(fill="x", **pad)
-        ttk.Label(info_frame, text="Total LEDs:").grid(row=0, column=0, sticky="w", **pad)
-        ttk.Label(info_frame, textvariable=self.total_leds_var).grid(
-            row=0, column=1, sticky="w", **pad
+        ttk.Label(summary_frame, text="Discovery:").grid(row=0, column=4, sticky="w")
+        ttk.Label(summary_frame, textvariable=self.discovery_var).grid(
+            row=0, column=5, sticky="w", padx=(4, 0)
         )
 
         control_frame = ttk.LabelFrame(right, text="Control")
         control_frame.pack(fill="x", **pad)
 
-        self.on_btn = ttk.Checkbutton(
-            control_frame, text="Power", variable=self.on_var, command=self.toggle_power
-        )
-        self.on_btn.grid(row=0, column=0, sticky="w", **pad)
-
-        ttk.Label(control_frame, text="Lit LEDs:").grid(row=1, column=0, sticky="w", **pad)
+        ttk.Label(control_frame, text="Lit LEDs:").grid(row=0, column=0, sticky="w", **pad)
         self.lit_scale = ttk.Scale(
             control_frame, from_=0, to=1, orient="horizontal", command=self._on_lit_change
         )
-        self.lit_scale.grid(row=1, column=1, sticky="ew", **pad)
+        self.lit_scale.grid(row=0, column=1, sticky="ew", **pad)
         self.lit_value_label = ttk.Label(control_frame, textvariable=self.lit_count_var)
-        self.lit_value_label.grid(row=1, column=2, sticky="w", **pad)
+        self.lit_value_label.grid(row=0, column=2, sticky="w", **pad)
 
         ttk.Label(control_frame, text="Position (0-100%):").grid(
-            row=2, column=0, sticky="w", **pad
+            row=1, column=0, sticky="w", **pad
         )
         self.pos_scale = ttk.Scale(
             control_frame, from_=0, to=100, orient="horizontal", command=self._on_pos_change
         )
-        self.pos_scale.grid(row=2, column=1, sticky="ew", **pad)
+        self.pos_scale.grid(row=1, column=1, sticky="ew", **pad)
         self.pos_value_label = ttk.Label(control_frame, textvariable=self.pos_var)
-        self.pos_value_label.grid(row=2, column=2, sticky="w", **pad)
+        self.pos_value_label.grid(row=1, column=2, sticky="w", **pad)
 
         control_frame.columnconfigure(1, weight=1)
+        self._set_parameters_enabled(False)
 
     def _http_url(self, ip, path, port=None):
         if port is None:
@@ -185,6 +208,30 @@ class WledGui(tk.Tk):
 
     def _set_status(self, text):
         self.after(0, lambda: self.status_var.set(text))
+
+    def _toggle_advanced_params(self):
+        if str(self.advanced_params_btn.cget("state")) == "disabled":
+            return
+        self._advanced_params_open = not self._advanced_params_open
+        if self._advanced_params_open:
+            self.advanced_params_frame.grid(row=1, column=0, columnspan=3, sticky="ew")
+            self._advanced_params_btn_text.set("Additional parameters ▾")
+            return
+        self.advanced_params_frame.grid_remove()
+        self._advanced_params_btn_text.set("Additional parameters ▸")
+
+    def _set_parameters_enabled(self, enabled):
+        state = "normal" if enabled else "disabled"
+        if not enabled and self._advanced_params_open:
+            self._advanced_params_open = False
+            self.advanced_params_frame.grid_remove()
+            self._advanced_params_btn_text.set("Additional parameters ▸")
+        self.advanced_params_btn.configure(state=state)
+        self.port_entry.configure(state=state)
+        self.timeout_entry.configure(state=state)
+        self.udp_port_entry.configure(state=state)
+        self.lit_scale.configure(state=state)
+        self.pos_scale.configure(state=state)
 
     def connect(self):
         ip = self.ip_var.get().strip()
@@ -202,6 +249,8 @@ class WledGui(tk.Tk):
         self._connected_ip = ip
         self._connected_port = current_port
         self.status_var.set("UDP ready (enable Receive UDP Realtime in WLED Sync settings)")
+        self._set_parameters_enabled(True)
+        self._update_devices(self._devices)
         self._load_led_count(ip, current_port)
 
     def disconnect(self, show_status=True):
@@ -212,6 +261,8 @@ class WledGui(tk.Tk):
         self._should_turn_on = []
         self._should_turn_off = []
         self._teardown_connection()
+        self._set_parameters_enabled(False)
+        self._update_devices(self._devices)
         if show_status:
             if restored:
                 self.status_var.set("Disconnected: previous mode restored")
@@ -220,14 +271,17 @@ class WledGui(tk.Tk):
 
     def _start_discovery(self):
         if Zeroconf is None:
+            self.discovery_var.set("Unavailable")
             self._set_status("mDNS not available. Install: pip install zeroconf")
             return
         try:
             self._zc = Zeroconf()
             self._listener = WledServiceListener(self)
             self._browser = ServiceBrowser(self._zc, "_wled._tcp.local.", self._listener)
+            self.discovery_var.set("Listening")
             self._set_status("Listening for WLED via mDNS...")
         except Exception as e:
+            self.discovery_var.set("Failed")
             self._set_status(f"Discovery start failed: {e}")
 
     def _stop_discovery(self):
@@ -245,6 +299,7 @@ class WledGui(tk.Tk):
             except Exception:
                 pass
         self._zc = None
+        self.discovery_var.set("Stopped")
 
     def _on_service_add_or_update(self, zc, service_type, name):
         info = zc.get_service_info(service_type, name, timeout=1500)
@@ -286,15 +341,19 @@ class WledGui(tk.Tk):
                 dedup[key] = (disp, ip, port)
         devices = sorted(dedup.values(), key=lambda item: (item[0].lower(), item[1], item[2]))
         self._update_devices(devices)
-        if not self._connected_ip:
-            self.status_var.set(f"Discovery: {len(devices)} device(s)")
+        self.discovery_var.set(f"{len(devices)} device(s)")
 
     def _update_devices(self, devices):
         prev_key = self._selected_device_key
         self._devices = devices
         self.device_list.delete(0, tk.END)
         for name, ip, port in self._devices:
-            self.device_list.insert(tk.END, f"{name} ({ip}:{port})")
+            is_connected = self._connected_ip == ip and self._connected_port == port
+            prefix = "● " if is_connected else "  "
+            idx = self.device_list.size()
+            self.device_list.insert(tk.END, f"{prefix}{name} ({ip}:{port})")
+            if is_connected:
+                self.device_list.itemconfig(idx, foreground="#1aa34a")
         if not self._devices:
             self.device_list.insert(tk.END, "No devices found")
             self._selected_device_key = None
@@ -317,11 +376,9 @@ class WledGui(tk.Tk):
         if selected_idx is None:
             selected_idx = 0
 
-        self._suppress_select_event = True
         self.device_list.selection_clear(0, tk.END)
         self.device_list.selection_set(selected_idx)
         self.device_list.activate(selected_idx)
-        self.after_idle(self._clear_suppress_select_event)
         self._selected_device_key = (self._devices[selected_idx][1], self._devices[selected_idx][2])
         if self._connected_ip and not any(
             ip == self._connected_ip and port == self._connected_port for _, ip, port in self._devices
@@ -329,24 +386,36 @@ class WledGui(tk.Tk):
             self.disconnect(show_status=False)
             self.status_var.set("Connected device disappeared")
 
-    def _clear_suppress_select_event(self):
-        self._suppress_select_event = False
-
-    def _on_device_select(self, _evt):
-        if self._suppress_select_event:
+    def _on_device_click(self, evt):
+        if not self._devices:
             return
+        idx = self.device_list.nearest(evt.y)
+        bbox = self.device_list.bbox(idx)
+        if not bbox:
+            return
+        _x, y, _w, h = bbox
+        if evt.y < y or evt.y > (y + h):
+            return
+        self._activate_device_by_index(idx)
+
+    def _on_device_activate_selected(self, _evt):
         sel = self.device_list.curselection()
         if not sel:
             return
-        idx = sel[0]
-        if idx >= len(self._devices):
+        self._activate_device_by_index(sel[0])
+
+    def _activate_device_by_index(self, idx):
+        if idx < 0 or idx >= len(self._devices):
             return
         name, ip, port = self._devices[idx]
         self.ip_var.set(ip)
         self.port_var.set(port)
         self._selected_device_key = (ip, port)
-        if self._connected_ip == ip and self._connected_port == port:
-            self.status_var.set(f"Selected: {name} ({ip}:{port})")
+        if self._connected_ip:
+            was_same_device = self._connected_ip == ip and self._connected_port == port
+            self.disconnect()
+            if was_same_device:
+                self.status_var.set(f"Disconnected: {name} ({ip}:{port})")
             return
         self.connect()
 
@@ -374,10 +443,6 @@ class WledGui(tk.Tk):
     def sync_state(self):
         return
 
-    def toggle_power(self):
-        if not self.on_var.get():
-            self._send_blackout()
-
     def _on_lit_change(self, _val):
         self.lit_count_var.set(int(float(self.lit_scale.get())))
         self._apply_segment()
@@ -398,15 +463,6 @@ class WledGui(tk.Tk):
             start = int(round((total - lit) * (pos / 100.0)))
         stop = start + lit
         self._target_lit = set(range(start, stop))
-        self._refresh_pending_arrays(total)
-        self._animate_segment(total)
-
-    def _send_blackout(self):
-        total = self.total_leds_var.get()
-        if total <= 0:
-            return
-        self._ensure_led_levels_size(total)
-        self._target_lit = set()
         self._refresh_pending_arrays(total)
         self._animate_segment(total)
 
