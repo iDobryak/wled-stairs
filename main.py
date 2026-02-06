@@ -60,6 +60,7 @@ class WledGui(tk.Tk):
         self._sock = None
         self._devices = []
         self._connected_ip = None
+        self._connected_port = None
         self._saved_mode_ip = None
         self._saved_mode_state = None
 
@@ -172,11 +173,16 @@ class WledGui(tk.Tk):
         if not ip:
             self.status_var.set("Enter IP")
             return
+        current_port = int(self.port_var.get())
+        if self._connected_ip == ip and self._connected_port == current_port:
+            self.status_var.set("Already connected")
+            return
         if self._connected_ip:
             self.disconnect(show_status=False)
         self._save_current_mode(ip)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._connected_ip = ip
+        self._connected_port = current_port
         self.status_var.set("UDP ready (enable Receive UDP Realtime in WLED Sync settings)")
         self._load_led_count(ip)
 
@@ -261,7 +267,7 @@ class WledGui(tk.Tk):
         name, ip, port = self._devices[idx]
         self.ip_var.set(ip)
         self.port_var.set(port)
-        self.connect()
+        self.status_var.set("Device selected. Press Connect")
 
     def _load_led_count(self, ip):
         try:
@@ -401,6 +407,7 @@ class WledGui(tk.Tk):
                 pass
         self._sock = None
         self._connected_ip = None
+        self._connected_port = None
 
     def _on_close(self):
         self.disconnect(show_status=False)
