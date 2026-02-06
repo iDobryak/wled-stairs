@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 import json
-import threading
 import socket
-import time
 import urllib.request
 import tkinter as tk
 from tkinter import ttk
@@ -21,6 +19,7 @@ DEFAULT_COLOR = [255, 255, 255]
 TURN_ON_INTERVAL_MS = 300
 TURN_OFF_INTERVAL_MS = 2000
 ANIMATION_TICK_MS = 50
+DISCOVERY_DEBOUNCE_MS = 250
 
 
 def http_json(url, timeout):
@@ -41,36 +40,58 @@ def http_post_json(url, payload, timeout):
         return json.loads(resp.read().decode("utf-8"))
 
 
+class WledServiceListener(ServiceListener):
+    def __init__(self, app):
+        self.app = app
+
+    def add_service(self, zc, service_type, name):
+        self.app._on_service_add_or_update(zc, service_type, name)
+
+    def update_service(self, zc, service_type, name):
+        self.app._on_service_add_or_update(zc, service_type, name)
+
+    def remove_service(self, _zc, _service_type, name):
+        self.app._on_service_remove(name)
+
+
 class WledGui(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("WLED Control")
-        self.geometry("520x360")
+        self.geometry("520x320")
 
         self.ip_var = tk.StringVar(value="")
         self.port_var = tk.IntVar(value=DEFAULT_PORT)
         self.timeout_var = tk.DoubleVar(value=DEFAULT_TIMEOUT)
         self.udp_port_var = tk.IntVar(value=DEFAULT_UDP_PORT)
         self.total_leds_var = tk.IntVar(value=0)
-        self.manual_total_var = tk.IntVar(value=0)
         self.lit_count_var = tk.IntVar(value=0)
         self.pos_var = tk.IntVar(value=0)
         self.on_var = tk.BooleanVar(value=False)
-        self.status_var = tk.StringVar(value="Not connected")
+        self.status_var = tk.StringVar(value="Listening for WLED via mDNS...")
 
         self._sock = None
         self._devices = []
+        self._services_by_name = {}
+        self._selected_device_key = None
+        self._suppress_select_event = False
         self._connected_ip = None
         self._connected_port = None
         self._saved_mode_ip = None
+        self._saved_mode_port = None
         self._saved_mode_state = None
         self._led_levels = []
         self._target_lit = set()
         self._should_turn_on = []
         self._should_turn_off = []
         self._anim_after_id = None
+        self._devices_sync_after_id = None
+        self._zc = None
+        self._browser = None
+        self._listener = None
 
         self._build_ui()
+        self._start_discovery()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_ui(self):
@@ -89,8 +110,6 @@ class WledGui(tk.Tk):
         self.device_list = tk.Listbox(left, height=12, width=26)
         self.device_list.pack(fill="y", padx=8, pady=8)
         self.device_list.bind("<<ListboxSelect>>", self._on_device_select)
-
-        ttk.Button(left, text="Scan", command=self.scan_devices).pack(padx=8, pady=(0, 8))
 
         conn_frame = ttk.LabelFrame(right, text="Connection")
         conn_frame.pack(fill="x", **pad)
@@ -115,11 +134,8 @@ class WledGui(tk.Tk):
             row=1, column=1, sticky="w", **pad
         )
 
-        ttk.Button(conn_frame, text="Connect", command=self.connect).grid(
-            row=0, column=6, sticky="e", **pad
-        )
-        ttk.Button(conn_frame, text="Disconnect", command=self.disconnect).grid(
-            row=1, column=6, sticky="e", **pad
+        ttk.Label(conn_frame, text="Discovery: live mDNS").grid(
+            row=1, column=2, columnspan=2, sticky="w", **pad
         )
 
         status_frame = ttk.Frame(right)
@@ -132,14 +148,6 @@ class WledGui(tk.Tk):
         ttk.Label(info_frame, text="Total LEDs:").grid(row=0, column=0, sticky="w", **pad)
         ttk.Label(info_frame, textvariable=self.total_leds_var).grid(
             row=0, column=1, sticky="w", **pad
-        )
-
-        ttk.Label(info_frame, text="Manual Total:").grid(row=1, column=0, sticky="w", **pad)
-        ttk.Entry(info_frame, textvariable=self.manual_total_var, width=8).grid(
-            row=1, column=1, sticky="w", **pad
-        )
-        ttk.Button(info_frame, text="Apply", command=self.apply_manual_total).grid(
-            row=1, column=2, sticky="w", **pad
         )
 
         control_frame = ttk.LabelFrame(right, text="Control")
@@ -170,9 +178,13 @@ class WledGui(tk.Tk):
 
         control_frame.columnconfigure(1, weight=1)
 
-    def _http_url(self, ip, path):
-        port = self.port_var.get()
+    def _http_url(self, ip, path, port=None):
+        if port is None:
+            port = self.port_var.get()
         return f"http://{ip}:{port}{path}"
+
+    def _set_status(self, text):
+        self.after(0, lambda: self.status_var.set(text))
 
     def connect(self):
         ip = self.ip_var.get().strip()
@@ -185,12 +197,12 @@ class WledGui(tk.Tk):
             return
         if self._connected_ip:
             self.disconnect(show_status=False)
-        self._save_current_mode(ip)
+        self._save_current_mode(ip, current_port)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._connected_ip = ip
         self._connected_port = current_port
         self.status_var.set("UDP ready (enable Receive UDP Realtime in WLED Sync settings)")
-        self._load_led_count(ip)
+        self._load_led_count(ip, current_port)
 
     def disconnect(self, show_status=True):
         restored = self._restore_previous_mode()
@@ -206,69 +218,123 @@ class WledGui(tk.Tk):
             else:
                 self.status_var.set("Disconnected")
 
-    def apply_manual_total(self):
-        manual = self.manual_total_var.get()
-        if manual <= 0:
-            self.status_var.set("Manual total must be > 0")
+    def _start_discovery(self):
+        if Zeroconf is None:
+            self._set_status("mDNS not available. Install: pip install zeroconf")
             return
-        self.total_leds_var.set(int(manual))
-        if self.lit_count_var.get() == 0:
-            self.lit_count_var.set(max(1, int(manual * 0.1)))
-        self._configure_scales()
-        self.status_var.set(f"Manual total applied: {manual}")
+        try:
+            self._zc = Zeroconf()
+            self._listener = WledServiceListener(self)
+            self._browser = ServiceBrowser(self._zc, "_wled._tcp.local.", self._listener)
+            self._set_status("Listening for WLED via mDNS...")
+        except Exception as e:
+            self._set_status(f"Discovery start failed: {e}")
 
-    def scan_devices(self):
-        self.device_list.delete(0, tk.END)
-        self._devices = []
-
-        def worker():
+    def _stop_discovery(self):
+        if self._devices_sync_after_id is not None:
             try:
-                if Zeroconf is None:
-                    self.status_var.set("mDNS not available. Install: pip install zeroconf")
-                    return
+                self.after_cancel(self._devices_sync_after_id)
+            except Exception:
+                pass
+            self._devices_sync_after_id = None
+        self._browser = None
+        self._listener = None
+        if self._zc is not None:
+            try:
+                self._zc.close()
+            except Exception:
+                pass
+        self._zc = None
 
-                self.status_var.set("Scanning via mDNS...")
-                found = []
-                seen = set()
+    def _on_service_add_or_update(self, zc, service_type, name):
+        info = zc.get_service_info(service_type, name, timeout=1500)
+        if not info or not info.addresses:
+            return
+        ip = socket.inet_ntoa(info.addresses[0])
+        port = info.port or DEFAULT_PORT
+        disp = name.split("._")[0] if "._" in name else name
+        self.after(0, lambda: self._upsert_service(name, (disp, ip, port)))
 
-                class Listener(ServiceListener):
-                    def add_service(self, zc, service_type, name):
-                        info = zc.get_service_info(service_type, name, timeout=1500)
-                        if not info:
-                            return
-                        if not info.addresses:
-                            return
-                        ip = socket.inet_ntoa(info.addresses[0])
-                        port = info.port or 80
-                        disp = name.split("._")[0] if "._" in name else name
-                        key = (ip, port)
-                        if key in seen:
-                            return
-                        seen.add(key)
-                        found.append((disp, ip, port))
+    def _on_service_remove(self, name):
+        self.after(0, lambda: self._remove_service(name))
 
-                zc = Zeroconf()
-                _browser = ServiceBrowser(zc, "_wled._tcp.local.", Listener())
-                time.sleep(3)
-                zc.close()
+    def _upsert_service(self, name, entry):
+        self._services_by_name[name] = entry
+        self._schedule_devices_sync()
 
-                self._devices = found
-                self._render_devices()
-                self.status_var.set(f"Scan done: {len(found)} device(s)")
-            except Exception as e:
-                self.status_var.set(f"Scan failed: {e}")
+    def _remove_service(self, name):
+        if name in self._services_by_name:
+            del self._services_by_name[name]
+        self._schedule_devices_sync()
 
-        threading.Thread(target=worker, daemon=True).start()
+    def _schedule_devices_sync(self):
+        if self._devices_sync_after_id is not None:
+            try:
+                self.after_cancel(self._devices_sync_after_id)
+            except Exception:
+                pass
+        self._devices_sync_after_id = self.after(
+            DISCOVERY_DEBOUNCE_MS, self._sync_devices_from_services
+        )
 
-    def _render_devices(self):
-        def ui():
-            for name, ip, port in self._devices:
-                self.device_list.insert(tk.END, f"{name} ({ip}:{port})")
-            if not self._devices:
-                self.device_list.insert(tk.END, "No devices found")
-        self.after(0, ui)
+    def _sync_devices_from_services(self):
+        self._devices_sync_after_id = None
+        dedup = {}
+        for disp, ip, port in self._services_by_name.values():
+            key = (ip, port)
+            if key not in dedup:
+                dedup[key] = (disp, ip, port)
+        devices = sorted(dedup.values(), key=lambda item: (item[0].lower(), item[1], item[2]))
+        self._update_devices(devices)
+        if not self._connected_ip:
+            self.status_var.set(f"Discovery: {len(devices)} device(s)")
+
+    def _update_devices(self, devices):
+        prev_key = self._selected_device_key
+        self._devices = devices
+        self.device_list.delete(0, tk.END)
+        for name, ip, port in self._devices:
+            self.device_list.insert(tk.END, f"{name} ({ip}:{port})")
+        if not self._devices:
+            self.device_list.insert(tk.END, "No devices found")
+            self._selected_device_key = None
+            if self._connected_ip:
+                self.disconnect(show_status=False)
+                self.status_var.set("Connected device disappeared")
+            return
+
+        selected_idx = None
+        if prev_key:
+            for idx, (_, ip, port) in enumerate(self._devices):
+                if (ip, port) == prev_key:
+                    selected_idx = idx
+                    break
+        if selected_idx is None:
+            for idx, (_, ip, port) in enumerate(self._devices):
+                if self._connected_ip == ip and self._connected_port == port:
+                    selected_idx = idx
+                    break
+        if selected_idx is None:
+            selected_idx = 0
+
+        self._suppress_select_event = True
+        self.device_list.selection_clear(0, tk.END)
+        self.device_list.selection_set(selected_idx)
+        self.device_list.activate(selected_idx)
+        self.after_idle(self._clear_suppress_select_event)
+        self._selected_device_key = (self._devices[selected_idx][1], self._devices[selected_idx][2])
+        if self._connected_ip and not any(
+            ip == self._connected_ip and port == self._connected_port for _, ip, port in self._devices
+        ):
+            self.disconnect(show_status=False)
+            self.status_var.set("Connected device disappeared")
+
+    def _clear_suppress_select_event(self):
+        self._suppress_select_event = False
 
     def _on_device_select(self, _evt):
+        if self._suppress_select_event:
+            return
         sel = self.device_list.curselection()
         if not sel:
             return
@@ -278,17 +344,20 @@ class WledGui(tk.Tk):
         name, ip, port = self._devices[idx]
         self.ip_var.set(ip)
         self.port_var.set(port)
-        self.status_var.set("Device selected. Press Connect")
+        self._selected_device_key = (ip, port)
+        if self._connected_ip == ip and self._connected_port == port:
+            self.status_var.set(f"Selected: {name} ({ip}:{port})")
+            return
+        self.connect()
 
-    def _load_led_count(self, ip):
+    def _load_led_count(self, ip, port):
         try:
-            info = http_json(self._http_url(ip, "/json/info"), self.timeout_var.get())
+            info = http_json(self._http_url(ip, "/json/info", port), self.timeout_var.get())
             leds = info.get("leds", {}) if isinstance(info, dict) else {}
             count = leds.get("count")
             if not isinstance(count, int) or count <= 0:
                 raise ValueError(f"LED count not found (count={count})")
             self.total_leds_var.set(int(count))
-            self.manual_total_var.set(int(count))
             if self.lit_count_var.get() == 0:
                 self.lit_count_var.set(max(1, int(count * 0.1)))
             self._configure_scales()
@@ -435,14 +504,16 @@ class WledGui(tk.Tk):
         except Exception as e:
             self.status_var.set(f"Send failed: {e}")
 
-    def _save_current_mode(self, ip):
+    def _save_current_mode(self, ip, port):
         self._saved_mode_ip = None
+        self._saved_mode_port = None
         self._saved_mode_state = None
         try:
-            state = http_json(self._http_url(ip, "/json/state"), self.timeout_var.get())
+            state = http_json(self._http_url(ip, "/json/state", port), self.timeout_var.get())
             payload = self._build_restore_payload(state)
             if payload:
                 self._saved_mode_ip = ip
+                self._saved_mode_port = port
                 self._saved_mode_state = payload
         except Exception as e:
             self.status_var.set(f"Mode save failed: {e}")
@@ -458,13 +529,15 @@ class WledGui(tk.Tk):
 
     def _restore_previous_mode(self):
         ip = self._saved_mode_ip
+        port = self._saved_mode_port
         state = self._saved_mode_state
         self._saved_mode_ip = None
+        self._saved_mode_port = None
         self._saved_mode_state = None
-        if not ip or not state:
+        if not ip or not port or not state:
             return False
         try:
-            http_post_json(self._http_url(ip, "/json/state"), state, self.timeout_var.get())
+            http_post_json(self._http_url(ip, "/json/state", port), state, self.timeout_var.get())
             return True
         except Exception as e:
             self.status_var.set(f"Mode restore failed: {e}")
@@ -481,6 +554,7 @@ class WledGui(tk.Tk):
         self._connected_port = None
 
     def _on_close(self):
+        self._stop_discovery()
         self.disconnect(show_status=False)
         self.destroy()
 
