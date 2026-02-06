@@ -1,9 +1,11 @@
 [project]
 name = "wled-stair"
 version = "0.1.0"
-description = "Add your description here"
+description = "WLED stair controller with pluggable data sources"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "paho-mqtt>=2.1.0",
+    "websocket-client>=1.8.0",
     "zeroconf>=0.148.0",
 ]
