@@ -16,6 +16,7 @@ DEFAULT_CONFIG = {
     "topic": "stairs/distance",
     "username": "",
     "password": "",
+    "password_secret_key": "mqtt.password",
     "use_tls": False,
     "qos": 0,
     "min_value": 0.0,

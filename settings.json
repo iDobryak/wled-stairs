@@ -11,6 +11,7 @@
     "home_assistant_ws": {
       "url": "http://homeassistant.local:8123",
       "token": "",
+      "token_secret_key": "home_assistant_ws.token",
       "entity_id": "sensor.stair_distance",
       "min_value": 0.0,
       "max_value": 400.0,
@@ -22,6 +23,7 @@
       "topic": "stairs/distance",
       "username": "",
       "password": "",
+      "password_secret_key": "mqtt.password",
       "use_tls": false,
       "qos": 0,
       "min_value": 0.0,

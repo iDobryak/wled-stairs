@@ -15,6 +15,7 @@ SOURCE_LABEL = "Home Assistant (WS)"
 DEFAULT_CONFIG = {
     "url": "http://homeassistant.local:8123",
     "token": "",
+    "token_secret_key": "home_assistant_ws.token",
     "entity_id": "sensor.stair_distance",
     "min_value": 0.0,
     "max_value": 400.0,
