@@ -1,0 +1,32 @@
+{
+  "source_mode": "manual",
+  "effect_mode": "partial",
+  "leds_each_side": 1,
+  "partial_leds_each_side": 1,
+  "position_offset_percent": 0,
+  "lit_count": 1,
+  "position_percent": 0,
+  "sources": {
+    "manual": {},
+    "home_assistant_ws": {
+      "url": "http://homeassistant.local:8123",
+      "token": "",
+      "entity_id": "sensor.stair_distance",
+      "min_value": 0.0,
+      "max_value": 400.0,
+      "invert": false
+    },
+    "mqtt": {
+      "host": "localhost",
+      "port": 1883,
+      "topic": "stairs/distance",
+      "username": "",
+      "password": "",
+      "use_tls": false,
+      "qos": 0,
+      "min_value": 0.0,
+      "max_value": 400.0,
+      "invert": false
+    }
+  }
+}
