@@ -10,6 +10,7 @@ from copy import deepcopy
 from tkinter import ttk
 
 from .control_sources import SOURCE_IDS, build_source, default_sources_config
+from .secret_store import SecretStore
 from .settings import SettingsStore
 
 try:
@@ -49,6 +50,8 @@ EFFECT_LABELS = {
     EFFECT_FROM_CENTER: "Подстветка от цента",
     EFFECT_TO_CENTER: "Подстветка к центру",
 }
+HA_TOKEN_SECRET_KEY_DEFAULT = "home_assistant_ws.token"
+MQTT_PASSWORD_SECRET_KEY_DEFAULT = "mqtt.password"
 
 
 def http_json(url, timeout):
@@ -91,6 +94,7 @@ class WledGui(tk.Tk):
         self.minsize(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
 
         self._settings_store = SettingsStore()
+        self._secret_store = SecretStore()
         self._settings = self._settings_store.load()
         self._default_sources = default_sources_config()
         loaded_sources = self._settings.get("sources", {})
@@ -121,6 +125,7 @@ class WledGui(tk.Tk):
         self.position_offset_var = tk.IntVar(value=int(self._settings.get("position_offset_percent", 0)))
         self.lit_label_var = tk.StringVar(value="LEDs each side:")
         self.counted_position_var = tk.StringVar(value="-")
+        self.secret_storage_var = tk.StringVar(value="-")
         self.ha_source_status_var = tk.StringVar(value="Not active")
         self.mqtt_source_status_var = tk.StringVar(value="Not active")
         self.ha_raw_value_var = tk.StringVar(value="-")
@@ -131,19 +136,30 @@ class WledGui(tk.Tk):
         self.mqtt_position_value_var = tk.StringVar(value="-")
 
         ha_cfg = self._sources_cfg.get(SOURCE_HA_WS, {})
+        self._ha_token_secret_key = str(ha_cfg.get("token_secret_key", HA_TOKEN_SECRET_KEY_DEFAULT))
         self.ha_url_var = tk.StringVar(value=ha_cfg.get("url", "http://homeassistant.local:8123"))
-        self.ha_token_var = tk.StringVar(value=ha_cfg.get("token", ""))
+        self.ha_token_var = tk.StringVar(
+            value=self._load_secret(self._ha_token_secret_key, fallback=str(ha_cfg.get("token", "")))
+        )
         self.ha_entity_var = tk.StringVar(value=ha_cfg.get("entity_id", "sensor.stair_distance"))
         self.ha_min_var = tk.DoubleVar(value=float(ha_cfg.get("min_value", 0)))
         self.ha_max_var = tk.DoubleVar(value=float(ha_cfg.get("max_value", 400)))
         self.ha_invert_var = tk.BooleanVar(value=bool(ha_cfg.get("invert", False)))
 
         mqtt_cfg = self._sources_cfg.get(SOURCE_MQTT, {})
+        self._mqtt_password_secret_key = str(
+            mqtt_cfg.get("password_secret_key", MQTT_PASSWORD_SECRET_KEY_DEFAULT)
+        )
         self.mqtt_host_var = tk.StringVar(value=mqtt_cfg.get("host", "localhost"))
         self.mqtt_port_var = tk.IntVar(value=int(mqtt_cfg.get("port", 1883)))
         self.mqtt_topic_var = tk.StringVar(value=mqtt_cfg.get("topic", "stairs/distance"))
         self.mqtt_username_var = tk.StringVar(value=mqtt_cfg.get("username", ""))
-        self.mqtt_password_var = tk.StringVar(value=mqtt_cfg.get("password", ""))
+        self.mqtt_password_var = tk.StringVar(
+            value=self._load_secret(self._mqtt_password_secret_key, fallback=str(mqtt_cfg.get("password", "")))
+        )
+        self._secrets_in_settings = bool(str(ha_cfg.get("token", "")).strip()) or bool(
+            str(mqtt_cfg.get("password", "")).strip()
+        )
         self.mqtt_tls_var = tk.BooleanVar(value=bool(mqtt_cfg.get("use_tls", False)))
         self.mqtt_qos_var = tk.IntVar(value=int(mqtt_cfg.get("qos", 0)))
         self.mqtt_min_var = tk.DoubleVar(value=float(mqtt_cfg.get("min_value", 0)))
@@ -183,6 +199,9 @@ class WledGui(tk.Tk):
         self._source_position_percent = None
 
         self._build_ui()
+        self._set_secret_storage_status(
+            from_settings=(self._secrets_in_settings or (not self._secret_store.available))
+        )
         self._set_all_source_status_idle()
         self._start_discovery()
         self._schedule_source_poll()
@@ -272,6 +291,9 @@ class WledGui(tk.Tk):
         ttk.Label(info_frame, textvariable=self.discovery_var).grid(
             row=1, column=3, sticky="w", padx=(4, 0)
         )
+        ttk.Label(info_frame, text="Secrets storage:").grid(row=3, column=0, sticky="w")
+        self.secret_storage_label = ttk.Label(info_frame, textvariable=self.secret_storage_var)
+        self.secret_storage_label.grid(row=3, column=1, sticky="w", padx=(4, 10))
 
         general_frame = ttk.LabelFrame(right, text="General Settings")
         general_frame.pack(fill="x", **pad)
@@ -476,6 +498,27 @@ class WledGui(tk.Tk):
     def _set_status(self, text):
         self.after(0, lambda: self.status_var.set(text))
 
+    def _load_secret(self, key: str, fallback: str = "") -> str:
+        secret = self._secret_store.get(key)
+        if secret is not None:
+            return secret
+        return fallback or ""
+
+    def _persist_secrets(self) -> bool:
+        if not self._secret_store.available:
+            return False
+        ha_ok = self._secret_store.set(self._ha_token_secret_key, self.ha_token_var.get())
+        mqtt_ok = self._secret_store.set(self._mqtt_password_secret_key, self.mqtt_password_var.get())
+        return ha_ok and mqtt_ok
+
+    def _set_secret_storage_status(self, from_settings: bool):
+        if from_settings:
+            self.secret_storage_var.set("settings.json (fallback)")
+            self.secret_storage_label.configure(foreground="#a12121")
+            return
+        self.secret_storage_var.set("System keychain")
+        self.secret_storage_label.configure(foreground="#1f7a1f")
+
     def _toggle_advanced_params(self):
         if str(self.advanced_params_btn.cget("state")) == "disabled":
             return
@@ -506,12 +549,12 @@ class WledGui(tk.Tk):
         source_mode = self.source_mode_var.get()
         effect_mode = self.effect_mode_var.get()
 
-        self.source_mode_combo.configure(state="readonly" if connected else "disabled")
-        self.effect_mode_combo.configure(state="readonly" if connected else "disabled")
+        self.source_mode_combo.configure(state="readonly")
+        self.effect_mode_combo.configure(state="readonly")
         if effect_mode == EFFECT_PARTIAL:
             self.additional_settings_label.grid()
             self.partial_effect_frame.grid()
-            self.lit_scale.configure(state="normal" if connected else "disabled")
+            self.lit_scale.configure(state="normal")
         else:
             self.additional_settings_label.grid_remove()
             self.partial_effect_frame.grid_remove()
@@ -521,7 +564,7 @@ class WledGui(tk.Tk):
             self.manual_frame.grid()
         else:
             self.manual_frame.grid_remove()
-        self.pos_scale.configure(state="normal" if (connected and source_mode == SOURCE_MANUAL) else "disabled")
+        self.pos_scale.configure(state="normal" if source_mode == SOURCE_MANUAL else "disabled")
 
         if source_mode == SOURCE_HA_WS:
             self.ha_frame.grid()
@@ -533,7 +576,7 @@ class WledGui(tk.Tk):
             self.ha_frame.grid_remove()
             self.mqtt_frame.grid_remove()
 
-        ha_state = "normal" if (connected and source_mode == SOURCE_HA_WS) else "disabled"
+        ha_state = "normal" if source_mode == SOURCE_HA_WS else "disabled"
         for widget in [
             self.ha_url_entry,
             self.ha_token_entry,
@@ -544,7 +587,7 @@ class WledGui(tk.Tk):
         ]:
             widget.configure(state=ha_state)
 
-        mqtt_state = "normal" if (connected and source_mode == SOURCE_MQTT) else "disabled"
+        mqtt_state = "normal" if source_mode == SOURCE_MQTT else "disabled"
         for widget in [
             self.mqtt_host_entry,
             self.mqtt_port_entry,
@@ -1234,13 +1277,20 @@ class WledGui(tk.Tk):
             }
         return {}
 
-    def _collect_settings(self):
+    def _collect_settings(self, store_plain_secrets: bool):
         all_sources = deepcopy(self._default_sources)
         for source_id in SOURCE_IDS:
             all_sources[source_id] = _deep_merge_dict(
                 all_sources.get(source_id, {}),
                 self._source_config_by_id(source_id),
             )
+        ha_cfg = all_sources.get(SOURCE_HA_WS, {})
+        mqtt_cfg = all_sources.get(SOURCE_MQTT, {})
+        ha_cfg["token_secret_key"] = self._ha_token_secret_key
+        mqtt_cfg["password_secret_key"] = self._mqtt_password_secret_key
+        if not store_plain_secrets:
+            ha_cfg["token"] = ""
+            mqtt_cfg["password"] = ""
         return {
             "source_mode": self.source_mode_var.get(),
             "leds_each_side": int(self.lit_count_var.get()),
@@ -1257,9 +1307,15 @@ class WledGui(tk.Tk):
 
     def _persist_settings(self, silent=False):
         try:
-            self._settings_store.save(self._collect_settings())
+            secrets_saved = self._persist_secrets()
+            store_plain_secrets = not secrets_saved
+            self._settings_store.save(self._collect_settings(store_plain_secrets=store_plain_secrets))
+            self._set_secret_storage_status(from_settings=store_plain_secrets)
             if not silent:
-                self.status_var.set("Settings saved")
+                if store_plain_secrets:
+                    self.status_var.set("Settings saved (plain secrets fallback)")
+                else:
+                    self.status_var.set("Settings saved")
         except Exception as exc:
             self.status_var.set(f"Settings save failed: {exc}")
 

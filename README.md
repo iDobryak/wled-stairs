@@ -56,6 +56,13 @@ GUI-приложение для управления WLED с модульным�
 
 Настройки сохраняются в `/Users/idobryak/OpenAi/projects/wled-stair/settings.json`.
 
+Секреты (`Home Assistant token`, `MQTT password`) сохраняются в системное хранилище ключей
+(через `keyring`) и не должны храниться в `settings.json`.
+Если keyring недоступен, используется fallback в `settings.json`.
+В блоке `INFO` отображается `Secrets storage`:
+- `System keychain` - секреты в хранилище ОС.
+- `settings.json (fallback)` - секреты в файле настроек (показывается красным).
+
 Формат:
 
 ```json
@@ -71,6 +78,7 @@ GUI-приложение для управления WLED с модульным�
     "home_assistant_ws": {
       "url": "http://homeassistant.local:8123",
       "token": "",
+      "token_secret_key": "home_assistant_ws.token",
       "entity_id": "sensor.stair_distance",
       "min_value": 0,
       "max_value": 400,
@@ -82,6 +90,7 @@ GUI-приложение для управления WLED с модульным�
       "topic": "stairs/distance",
       "username": "",
       "password": "",
+      "password_secret_key": "mqtt.password",
       "use_tls": false,
       "qos": 0,
       "min_value": 0,
