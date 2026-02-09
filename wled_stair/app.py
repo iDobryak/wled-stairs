@@ -10,6 +10,7 @@ from copy import deepcopy
 from tkinter import ttk
 
 from .control_sources import SOURCE_IDS, build_source, default_sources_config
+from .i18n import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGE_IDS, TRANSLATIONS_BY_LANGUAGE
 from .secret_store import SecretStore
 from .settings import SettingsStore
 
@@ -44,12 +45,8 @@ EFFECT_RAMP_MS = 4000
 PRESENCE_RELEASE_MS = 3000
 OFFSET_MIN = -50
 OFFSET_MAX = 50
-EFFECT_LABELS = {
-    EFFECT_PARTIAL: "Частичная подсветка",
-    EFFECT_FROM_SIDE: "Подстветка со стороны",
-    EFFECT_FROM_CENTER: "Подстветка от цента",
-    EFFECT_TO_CENTER: "Подстветка к центру",
-}
+LANGUAGE_IDS = SUPPORTED_LANGUAGE_IDS
+I18N = TRANSLATIONS_BY_LANGUAGE
 HA_TOKEN_SECRET_KEY_DEFAULT = "home_assistant_ws.token"
 MQTT_PASSWORD_SECRET_KEY_DEFAULT = "mqtt.password"
 
@@ -89,7 +86,7 @@ class WledServiceListener(ServiceListener):
 class WledGui(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("WLED Control")
+        self.title(I18N[DEFAULT_LANGUAGE]["title"])
         self.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
         self.minsize(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
 
@@ -103,6 +100,9 @@ class WledGui(tk.Tk):
         source_mode = self._settings.get("source_mode", SOURCE_MANUAL)
         if source_mode not in SOURCE_IDS:
             source_mode = SOURCE_MANUAL
+        language = str(self._settings.get("language", DEFAULT_LANGUAGE)).lower()
+        if language not in LANGUAGE_IDS:
+            language = DEFAULT_LANGUAGE
 
         self.ip_var = tk.StringVar(value="")
         self.port_var = tk.IntVar(value=DEFAULT_PORT)
@@ -115,19 +115,27 @@ class WledGui(tk.Tk):
         )
         self.lit_count_var = tk.IntVar(value=int(partial_leds_default))
         self.pos_var = tk.IntVar(value=int(self._settings.get("position_percent", 0)))
-        self.status_var = tk.StringVar(value="Listening for WLED via mDNS...")
-        self.discovery_var = tk.StringVar(value="Starting...")
+        self.language_var = tk.StringVar(value=language)
+        self.language_display_var = tk.StringVar(value=self._language_label(language))
+        self.status_var = tk.StringVar(value=self._tr("status.discovery_listening"))
+        self.discovery_var = tk.StringVar(value=self._tr("status.discovery_starting"))
         self.source_mode_var = tk.StringVar(value=source_mode)
+        self.source_display_var = tk.StringVar(value=self._source_label(source_mode))
         self.effect_mode_var = tk.StringVar(value=self._settings.get("effect_mode", EFFECT_PARTIAL))
-        if self.effect_mode_var.get() not in EFFECT_LABELS:
+        if self.effect_mode_var.get() not in (
+            EFFECT_PARTIAL,
+            EFFECT_FROM_SIDE,
+            EFFECT_FROM_CENTER,
+            EFFECT_TO_CENTER,
+        ):
             self.effect_mode_var.set(EFFECT_PARTIAL)
-        self.effect_display_var = tk.StringVar(value=EFFECT_LABELS[self.effect_mode_var.get()])
+        self.effect_display_var = tk.StringVar(value=self._effect_label(self.effect_mode_var.get()))
         self.position_offset_var = tk.IntVar(value=int(self._settings.get("position_offset_percent", 0)))
-        self.lit_label_var = tk.StringVar(value="LEDs each side:")
+        self.lit_label_var = tk.StringVar(value=self._tr("label.leds_each_side"))
         self.counted_position_var = tk.StringVar(value="-")
         self.secret_storage_var = tk.StringVar(value="-")
-        self.ha_source_status_var = tk.StringVar(value="Not active")
-        self.mqtt_source_status_var = tk.StringVar(value="Not active")
+        self.ha_source_status_var = tk.StringVar(value=self._tr("status.not_active"))
+        self.mqtt_source_status_var = tk.StringVar(value=self._tr("status.not_active"))
         self.ha_raw_value_var = tk.StringVar(value="-")
         self.ha_numeric_value_var = tk.StringVar(value="-")
         self.ha_position_value_var = tk.StringVar(value="-")
@@ -167,7 +175,7 @@ class WledGui(tk.Tk):
         self.mqtt_invert_var = tk.BooleanVar(value=bool(mqtt_cfg.get("invert", False)))
 
         self._advanced_params_open = False
-        self._advanced_params_btn_text = tk.StringVar(value="Additional parameters ▸")
+        self._advanced_params_btn_text = tk.StringVar(value=self._tr("advanced.closed"))
         self._updating_from_source = False
 
         self._sock = None
@@ -214,8 +222,8 @@ class WledGui(tk.Tk):
         root = ttk.Frame(self)
         root.pack(fill="both", expand=True, **pad)
 
-        left = ttk.LabelFrame(root, text="Devices")
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        self.left_frame = ttk.LabelFrame(root, text="")
+        self.left_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         right_container = ttk.Frame(root)
         right_container.grid(row=0, column=1, sticky="nsew")
         right_container.columnconfigure(0, weight=1)
@@ -239,87 +247,115 @@ class WledGui(tk.Tk):
         root.columnconfigure(1, weight=4, minsize=620)
         root.rowconfigure(0, weight=1)
 
-        self.device_list = tk.Listbox(left, height=12, width=26)
-        self.device_list.pack(fill="both", expand=True, padx=8, pady=8)
+        left_header = ttk.Frame(self.left_frame)
+        left_header.pack(fill="x", padx=8, pady=(6, 2))
+        left_header.columnconfigure(0, weight=1)
+        self.left_title_label = ttk.Label(left_header, text=self._tr("frame.devices"))
+        self.left_title_label.grid(row=0, column=0, sticky="w")
+        self.language_label = ttk.Label(left_header, text=self._tr("language"))
+        self.language_label.grid(row=0, column=1, sticky="e", padx=(8, 4))
+        self.language_combo = ttk.Combobox(
+            left_header,
+            textvariable=self.language_display_var,
+            values=[self._language_label(code) for code in LANGUAGE_IDS],
+            state="readonly",
+            width=10,
+        )
+        self.language_combo.grid(row=0, column=2, sticky="e")
+        self.language_combo.bind("<<ComboboxSelected>>", self._on_language_change)
+
+        self.device_list = tk.Listbox(self.left_frame, height=12, width=26)
+        self.device_list.pack(fill="both", expand=True, padx=8, pady=(2, 8))
         self.device_list.bind("<ButtonRelease-1>", self._on_device_click)
         self.device_list.bind("<Return>", self._on_device_activate_selected)
 
-        conn_frame = ttk.LabelFrame(right, text="Connection")
-        conn_frame.pack(fill="x", **pad)
-        conn_frame.columnconfigure(1, weight=1)
-        conn_frame.columnconfigure(2, weight=0)
+        self.conn_frame = ttk.LabelFrame(right, text=self._tr("frame.connection"))
+        self.conn_frame.pack(fill="x", **pad)
+        self.conn_frame.columnconfigure(1, weight=1)
+        self.conn_frame.columnconfigure(2, weight=0)
 
-        ttk.Label(conn_frame, text="IP").grid(row=0, column=0, sticky="w", **pad)
-        ttk.Entry(conn_frame, textvariable=self.ip_var, width=18).grid(
+        self.ip_label = ttk.Label(self.conn_frame, text=self._tr("label.ip"))
+        self.ip_label.grid(row=0, column=0, sticky="w", **pad)
+        ttk.Entry(self.conn_frame, textvariable=self.ip_var, width=18).grid(
             row=0, column=1, sticky="ew", **pad
         )
 
         self.advanced_params_btn = ttk.Button(
-            conn_frame, textvariable=self._advanced_params_btn_text, command=self._toggle_advanced_params
+            self.conn_frame, textvariable=self._advanced_params_btn_text, command=self._toggle_advanced_params
         )
         self.advanced_params_btn.grid(row=0, column=2, sticky="e", **pad)
 
-        self.advanced_params_frame = ttk.Frame(conn_frame)
+        self.advanced_params_frame = ttk.Frame(self.conn_frame)
         self.advanced_params_frame.columnconfigure(1, weight=1)
         self.advanced_params_frame.columnconfigure(3, weight=1)
-        ttk.Label(self.advanced_params_frame, text="Port").grid(row=0, column=0, sticky="w", **pad)
+        self.port_label = ttk.Label(self.advanced_params_frame, text=self._tr("label.port"))
+        self.port_label.grid(row=0, column=0, sticky="w", **pad)
         self.port_entry = ttk.Entry(self.advanced_params_frame, textvariable=self.port_var, width=8)
         self.port_entry.grid(row=0, column=1, sticky="ew", **pad)
-        ttk.Label(self.advanced_params_frame, text="Timeout (s)").grid(row=0, column=2, sticky="w", **pad)
+        self.timeout_label = ttk.Label(self.advanced_params_frame, text=self._tr("label.timeout"))
+        self.timeout_label.grid(row=0, column=2, sticky="w", **pad)
         self.timeout_entry = ttk.Entry(self.advanced_params_frame, textvariable=self.timeout_var, width=8)
         self.timeout_entry.grid(row=0, column=3, sticky="ew", **pad)
-        ttk.Label(self.advanced_params_frame, text="UDP Port").grid(row=1, column=0, sticky="w", **pad)
+        self.udp_port_label = ttk.Label(self.advanced_params_frame, text=self._tr("label.udp_port"))
+        self.udp_port_label.grid(row=1, column=0, sticky="w", **pad)
         self.udp_port_entry = ttk.Entry(self.advanced_params_frame, textvariable=self.udp_port_var, width=8)
         self.udp_port_entry.grid(row=1, column=1, sticky="ew", **pad)
 
-        info_frame = ttk.LabelFrame(right, text="INFO")
-        info_frame.pack(fill="x", **pad)
-        info_frame.columnconfigure(1, weight=1)
-        ttk.Label(info_frame, text="Status:").grid(row=0, column=0, sticky="w")
+        self.info_frame = ttk.LabelFrame(right, text=self._tr("frame.info"))
+        self.info_frame.pack(fill="x", **pad)
+        self.info_frame.columnconfigure(1, weight=1)
+        self.status_label = ttk.Label(self.info_frame, text=self._tr("label.status"))
+        self.status_label.grid(row=0, column=0, sticky="w")
         ttk.Label(
-            info_frame, textvariable=self.status_var, anchor="w", width=36
+            self.info_frame, textvariable=self.status_var, anchor="w", width=36
         ).grid(row=0, column=1, sticky="ew", padx=(4, 10))
-        ttk.Label(info_frame, text="LEDs:").grid(row=1, column=0, sticky="w")
-        ttk.Label(info_frame, textvariable=self.total_leds_var).grid(
+        self.leds_label = ttk.Label(self.info_frame, text=self._tr("label.leds"))
+        self.leds_label.grid(row=1, column=0, sticky="w")
+        ttk.Label(self.info_frame, textvariable=self.total_leds_var).grid(
             row=1, column=1, sticky="w", padx=(4, 10)
         )
-        ttk.Label(info_frame, text="Counted Position:").grid(row=2, column=0, sticky="w")
-        ttk.Label(info_frame, textvariable=self.counted_position_var).grid(
+        self.counted_position_label = ttk.Label(self.info_frame, text=self._tr("label.counted_position"))
+        self.counted_position_label.grid(row=2, column=0, sticky="w")
+        ttk.Label(self.info_frame, textvariable=self.counted_position_var).grid(
             row=2, column=1, sticky="w", padx=(4, 10)
         )
-        ttk.Label(info_frame, text="Discovery:").grid(row=1, column=2, sticky="w")
-        ttk.Label(info_frame, textvariable=self.discovery_var).grid(
+        self.discovery_label = ttk.Label(self.info_frame, text=self._tr("label.discovery"))
+        self.discovery_label.grid(row=1, column=2, sticky="w")
+        ttk.Label(self.info_frame, textvariable=self.discovery_var).grid(
             row=1, column=3, sticky="w", padx=(4, 0)
         )
-        ttk.Label(info_frame, text="Secrets storage:").grid(row=3, column=0, sticky="w")
-        self.secret_storage_label = ttk.Label(info_frame, textvariable=self.secret_storage_var)
+        self.secrets_storage_label = ttk.Label(self.info_frame, text=self._tr("label.secrets_storage"))
+        self.secrets_storage_label.grid(row=3, column=0, sticky="w")
+        self.secret_storage_label = ttk.Label(self.info_frame, textvariable=self.secret_storage_var)
         self.secret_storage_label.grid(row=3, column=1, sticky="w", padx=(4, 10))
 
-        general_frame = ttk.LabelFrame(right, text="General Settings")
-        general_frame.pack(fill="x", **pad)
-        general_frame.columnconfigure(1, weight=1)
-        ttk.Label(general_frame, text="Offset (-50..50)%:").grid(row=0, column=0, sticky="w", **pad)
+        self.general_frame = ttk.LabelFrame(right, text=self._tr("frame.general_settings"))
+        self.general_frame.pack(fill="x", **pad)
+        self.general_frame.columnconfigure(1, weight=1)
+        self.offset_label = ttk.Label(self.general_frame, text=self._tr("label.offset"))
+        self.offset_label.grid(row=0, column=0, sticky="w", **pad)
         self.offset_scale = ttk.Scale(
-            general_frame, from_=OFFSET_MIN, to=OFFSET_MAX, orient="horizontal", command=self._on_offset_change
+            self.general_frame, from_=OFFSET_MIN, to=OFFSET_MAX, orient="horizontal", command=self._on_offset_change
         )
         self.offset_scale.grid(row=0, column=1, sticky="ew", **pad)
-        self.offset_value_label = ttk.Label(general_frame, textvariable=self.position_offset_var)
+        self.offset_value_label = ttk.Label(self.general_frame, textvariable=self.position_offset_var)
         self.offset_value_label.grid(row=0, column=2, sticky="w", **pad)
 
-        ttk.Label(general_frame, text="Effect:").grid(row=1, column=0, sticky="w", **pad)
+        self.effect_label = ttk.Label(self.general_frame, text=self._tr("label.effect"))
+        self.effect_label.grid(row=1, column=0, sticky="w", **pad)
         self.effect_mode_combo = ttk.Combobox(
-            general_frame,
+            self.general_frame,
             textvariable=self.effect_display_var,
-            values=[EFFECT_LABELS[key] for key in EFFECT_LABELS],
+            values=[self._effect_label(key) for key in self._effect_ids()],
             state="readonly",
             width=30,
         )
         self.effect_mode_combo.grid(row=1, column=1, sticky="ew", **pad)
         self.effect_mode_combo.bind("<<ComboboxSelected>>", self._on_effect_mode_change)
 
-        self.additional_settings_label = ttk.Label(general_frame, text="Дополнительные настройки")
+        self.additional_settings_label = ttk.Label(self.general_frame, text=self._tr("label.additional_settings"))
         self.additional_settings_label.grid(row=2, column=0, columnspan=3, sticky="w", padx=8, pady=(4, 0))
-        self.partial_effect_frame = ttk.Frame(general_frame)
+        self.partial_effect_frame = ttk.Frame(self.general_frame)
         self.partial_effect_frame.grid(row=3, column=0, columnspan=3, sticky="ew", padx=8, pady=(0, 6))
         self.partial_effect_frame.columnconfigure(1, weight=1)
         self.lit_label = ttk.Label(self.partial_effect_frame, textvariable=self.lit_label_var)
@@ -331,25 +367,27 @@ class WledGui(tk.Tk):
         self.lit_value_label = ttk.Label(self.partial_effect_frame, textvariable=self.lit_count_var)
         self.lit_value_label.grid(row=0, column=2, sticky="w", **pad)
 
-        source_frame = ttk.LabelFrame(right, text="Data Source")
-        source_frame.pack(fill="x", **pad)
-        source_frame.columnconfigure(1, weight=1)
+        self.source_frame = ttk.LabelFrame(right, text=self._tr("frame.data_source"))
+        self.source_frame.pack(fill="x", **pad)
+        self.source_frame.columnconfigure(1, weight=1)
 
-        ttk.Label(source_frame, text="Mode:").grid(row=0, column=0, sticky="w", **pad)
+        self.mode_label = ttk.Label(self.source_frame, text=self._tr("label.mode"))
+        self.mode_label.grid(row=0, column=0, sticky="w", **pad)
         self.source_mode_combo = ttk.Combobox(
-            source_frame,
-            textvariable=self.source_mode_var,
-            values=SOURCE_IDS,
+            self.source_frame,
+            textvariable=self.source_display_var,
+            values=[self._source_label(source_id) for source_id in SOURCE_IDS],
             state="readonly",
             width=24,
         )
         self.source_mode_combo.grid(row=0, column=1, sticky="ew", **pad)
         self.source_mode_combo.bind("<<ComboboxSelected>>", self._on_source_mode_change)
 
-        self.manual_frame = ttk.LabelFrame(source_frame, text="Manual Input")
+        self.manual_frame = ttk.LabelFrame(self.source_frame, text=self._tr("frame.manual"))
         self.manual_frame.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 6))
         self.manual_frame.columnconfigure(1, weight=1)
-        ttk.Label(self.manual_frame, text="Position (0-100%):").grid(row=0, column=0, sticky="w", **pad)
+        self.manual_position_label = ttk.Label(self.manual_frame, text=self._tr("label.manual_position"))
+        self.manual_position_label.grid(row=0, column=0, sticky="w", **pad)
         self.pos_scale = ttk.Scale(
             self.manual_frame, from_=0, to=100, orient="horizontal", command=self._on_pos_change
         )
@@ -357,110 +395,280 @@ class WledGui(tk.Tk):
         self.pos_value_label = ttk.Label(self.manual_frame, textvariable=self.pos_var)
         self.pos_value_label.grid(row=0, column=2, sticky="w", **pad)
 
-        self.ha_frame = ttk.LabelFrame(source_frame, text="Home Assistant")
+        self.ha_frame = ttk.LabelFrame(self.source_frame, text=self._tr("frame.home_assistant"))
         self.ha_frame.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=(4, 6))
         self.ha_frame.columnconfigure(1, weight=1)
 
-        ttk.Label(self.ha_frame, text="Status").grid(row=0, column=0, sticky="w", **pad)
+        self.ha_status_caption_label = ttk.Label(self.ha_frame, text=self._tr("label.source_status"))
+        self.ha_status_caption_label.grid(row=0, column=0, sticky="w", **pad)
         self.ha_status_label = ttk.Label(self.ha_frame, textvariable=self.ha_source_status_var)
         self.ha_status_label.grid(row=0, column=1, sticky="w", **pad)
 
         ha_values_frame = ttk.Frame(self.ha_frame)
         ha_values_frame.grid(row=1, column=0, columnspan=2, sticky="ew")
-        ttk.Label(ha_values_frame, text="Last raw").grid(row=0, column=0, sticky="w", **pad)
+        self.ha_last_raw_label = ttk.Label(ha_values_frame, text=self._tr("label.last_raw"))
+        self.ha_last_raw_label.grid(row=0, column=0, sticky="w", **pad)
         ttk.Label(ha_values_frame, textvariable=self.ha_raw_value_var).grid(row=0, column=1, sticky="w", **pad)
-        ttk.Label(ha_values_frame, text="Last numeric").grid(row=0, column=2, sticky="w", **pad)
+        self.ha_last_numeric_label = ttk.Label(ha_values_frame, text=self._tr("label.last_numeric"))
+        self.ha_last_numeric_label.grid(row=0, column=2, sticky="w", **pad)
         ttk.Label(ha_values_frame, textvariable=self.ha_numeric_value_var).grid(row=0, column=3, sticky="w", **pad)
-        ttk.Label(ha_values_frame, text="Last position").grid(row=0, column=4, sticky="w", **pad)
+        self.ha_last_position_label = ttk.Label(ha_values_frame, text=self._tr("label.last_position"))
+        self.ha_last_position_label.grid(row=0, column=4, sticky="w", **pad)
         ttk.Label(ha_values_frame, textvariable=self.ha_position_value_var).grid(row=0, column=5, sticky="w", **pad)
 
-        ttk.Label(self.ha_frame, text="HA URL").grid(row=2, column=0, sticky="w", **pad)
+        self.ha_url_label = ttk.Label(self.ha_frame, text=self._tr("label.ha_url"))
+        self.ha_url_label.grid(row=2, column=0, sticky="w", **pad)
         self.ha_url_entry = ttk.Entry(self.ha_frame, textvariable=self.ha_url_var)
         self.ha_url_entry.grid(row=2, column=1, sticky="ew", **pad)
 
-        ttk.Label(self.ha_frame, text="Token").grid(row=3, column=0, sticky="w", **pad)
+        self.ha_token_label = ttk.Label(self.ha_frame, text=self._tr("label.token"))
+        self.ha_token_label.grid(row=3, column=0, sticky="w", **pad)
         self.ha_token_entry = ttk.Entry(self.ha_frame, textvariable=self.ha_token_var, show="*")
         self.ha_token_entry.grid(row=3, column=1, sticky="ew", **pad)
 
-        ttk.Label(self.ha_frame, text="Entity ID").grid(row=4, column=0, sticky="w", **pad)
+        self.ha_entity_label = ttk.Label(self.ha_frame, text=self._tr("label.entity_id"))
+        self.ha_entity_label.grid(row=4, column=0, sticky="w", **pad)
         self.ha_entity_entry = ttk.Entry(self.ha_frame, textvariable=self.ha_entity_var)
         self.ha_entity_entry.grid(row=4, column=1, sticky="ew", **pad)
 
         ha_range_frame = ttk.Frame(self.ha_frame)
         ha_range_frame.grid(row=5, column=0, columnspan=2, sticky="ew")
-        ttk.Label(ha_range_frame, text="Min").grid(row=0, column=0, sticky="w", **pad)
+        self.ha_min_label = ttk.Label(ha_range_frame, text=self._tr("label.min"))
+        self.ha_min_label.grid(row=0, column=0, sticky="w", **pad)
         self.ha_min_entry = ttk.Entry(ha_range_frame, textvariable=self.ha_min_var, width=8)
         self.ha_min_entry.grid(row=0, column=1, sticky="w", **pad)
-        ttk.Label(ha_range_frame, text="Max").grid(row=0, column=2, sticky="w", **pad)
+        self.ha_max_label = ttk.Label(ha_range_frame, text=self._tr("label.max"))
+        self.ha_max_label.grid(row=0, column=2, sticky="w", **pad)
         self.ha_max_entry = ttk.Entry(ha_range_frame, textvariable=self.ha_max_var, width=8)
         self.ha_max_entry.grid(row=0, column=3, sticky="w", **pad)
-        self.ha_invert_check = ttk.Checkbutton(ha_range_frame, text="Invert", variable=self.ha_invert_var)
+        self.ha_invert_check = ttk.Checkbutton(ha_range_frame, text=self._tr("label.invert"), variable=self.ha_invert_var)
         self.ha_invert_check.grid(row=0, column=4, sticky="w", **pad)
 
-        self.mqtt_frame = ttk.LabelFrame(source_frame, text="MQTT")
+        self.mqtt_frame = ttk.LabelFrame(self.source_frame, text=self._tr("frame.mqtt"))
         self.mqtt_frame.grid(row=3, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 6))
         self.mqtt_frame.columnconfigure(1, weight=1)
 
-        ttk.Label(self.mqtt_frame, text="Status").grid(row=0, column=0, sticky="w", **pad)
+        self.mqtt_status_caption_label = ttk.Label(self.mqtt_frame, text=self._tr("label.source_status"))
+        self.mqtt_status_caption_label.grid(row=0, column=0, sticky="w", **pad)
         self.mqtt_status_label = ttk.Label(self.mqtt_frame, textvariable=self.mqtt_source_status_var)
         self.mqtt_status_label.grid(row=0, column=1, sticky="w", **pad)
 
         mqtt_values_frame = ttk.Frame(self.mqtt_frame)
         mqtt_values_frame.grid(row=1, column=0, columnspan=2, sticky="ew")
-        ttk.Label(mqtt_values_frame, text="Last raw").grid(row=0, column=0, sticky="w", **pad)
+        self.mqtt_last_raw_label = ttk.Label(mqtt_values_frame, text=self._tr("label.last_raw"))
+        self.mqtt_last_raw_label.grid(row=0, column=0, sticky="w", **pad)
         ttk.Label(mqtt_values_frame, textvariable=self.mqtt_raw_value_var).grid(row=0, column=1, sticky="w", **pad)
-        ttk.Label(mqtt_values_frame, text="Last numeric").grid(row=0, column=2, sticky="w", **pad)
+        self.mqtt_last_numeric_label = ttk.Label(mqtt_values_frame, text=self._tr("label.last_numeric"))
+        self.mqtt_last_numeric_label.grid(row=0, column=2, sticky="w", **pad)
         ttk.Label(mqtt_values_frame, textvariable=self.mqtt_numeric_value_var).grid(row=0, column=3, sticky="w", **pad)
-        ttk.Label(mqtt_values_frame, text="Last position").grid(row=0, column=4, sticky="w", **pad)
+        self.mqtt_last_position_label = ttk.Label(mqtt_values_frame, text=self._tr("label.last_position"))
+        self.mqtt_last_position_label.grid(row=0, column=4, sticky="w", **pad)
         ttk.Label(mqtt_values_frame, textvariable=self.mqtt_position_value_var).grid(row=0, column=5, sticky="w", **pad)
 
-        ttk.Label(self.mqtt_frame, text="Host").grid(row=2, column=0, sticky="w", **pad)
+        self.mqtt_host_label = ttk.Label(self.mqtt_frame, text=self._tr("label.host"))
+        self.mqtt_host_label.grid(row=2, column=0, sticky="w", **pad)
         self.mqtt_host_entry = ttk.Entry(self.mqtt_frame, textvariable=self.mqtt_host_var)
         self.mqtt_host_entry.grid(row=2, column=1, sticky="ew", **pad)
 
-        ttk.Label(self.mqtt_frame, text="Port").grid(row=3, column=0, sticky="w", **pad)
+        self.mqtt_port_label = ttk.Label(self.mqtt_frame, text=self._tr("label.port"))
+        self.mqtt_port_label.grid(row=3, column=0, sticky="w", **pad)
         self.mqtt_port_entry = ttk.Entry(self.mqtt_frame, textvariable=self.mqtt_port_var, width=10)
         self.mqtt_port_entry.grid(row=3, column=1, sticky="w", **pad)
 
-        ttk.Label(self.mqtt_frame, text="Topic").grid(row=4, column=0, sticky="w", **pad)
+        self.mqtt_topic_label = ttk.Label(self.mqtt_frame, text=self._tr("label.topic"))
+        self.mqtt_topic_label.grid(row=4, column=0, sticky="w", **pad)
         self.mqtt_topic_entry = ttk.Entry(self.mqtt_frame, textvariable=self.mqtt_topic_var)
         self.mqtt_topic_entry.grid(row=4, column=1, sticky="ew", **pad)
 
-        ttk.Label(self.mqtt_frame, text="Username").grid(row=5, column=0, sticky="w", **pad)
+        self.mqtt_username_label = ttk.Label(self.mqtt_frame, text=self._tr("label.username"))
+        self.mqtt_username_label.grid(row=5, column=0, sticky="w", **pad)
         self.mqtt_username_entry = ttk.Entry(self.mqtt_frame, textvariable=self.mqtt_username_var)
         self.mqtt_username_entry.grid(row=5, column=1, sticky="ew", **pad)
 
-        ttk.Label(self.mqtt_frame, text="Password").grid(row=6, column=0, sticky="w", **pad)
+        self.mqtt_password_label = ttk.Label(self.mqtt_frame, text=self._tr("label.password"))
+        self.mqtt_password_label.grid(row=6, column=0, sticky="w", **pad)
         self.mqtt_password_entry = ttk.Entry(self.mqtt_frame, textvariable=self.mqtt_password_var, show="*")
         self.mqtt_password_entry.grid(row=6, column=1, sticky="ew", **pad)
 
         mqtt_opts_frame = ttk.Frame(self.mqtt_frame)
         mqtt_opts_frame.grid(row=7, column=0, columnspan=2, sticky="ew")
-        self.mqtt_tls_check = ttk.Checkbutton(mqtt_opts_frame, text="Use TLS", variable=self.mqtt_tls_var)
+        self.mqtt_tls_check = ttk.Checkbutton(mqtt_opts_frame, text=self._tr("label.use_tls"), variable=self.mqtt_tls_var)
         self.mqtt_tls_check.grid(row=0, column=0, sticky="w", **pad)
-        ttk.Label(mqtt_opts_frame, text="QoS").grid(row=0, column=1, sticky="w", **pad)
+        self.mqtt_qos_label = ttk.Label(mqtt_opts_frame, text=self._tr("label.qos"))
+        self.mqtt_qos_label.grid(row=0, column=1, sticky="w", **pad)
         self.mqtt_qos_entry = ttk.Entry(mqtt_opts_frame, textvariable=self.mqtt_qos_var, width=5)
         self.mqtt_qos_entry.grid(row=0, column=2, sticky="w", **pad)
 
         mqtt_range_frame = ttk.Frame(self.mqtt_frame)
         mqtt_range_frame.grid(row=8, column=0, columnspan=2, sticky="ew")
-        ttk.Label(mqtt_range_frame, text="Min").grid(row=0, column=0, sticky="w", **pad)
+        self.mqtt_min_label = ttk.Label(mqtt_range_frame, text=self._tr("label.min"))
+        self.mqtt_min_label.grid(row=0, column=0, sticky="w", **pad)
         self.mqtt_min_entry = ttk.Entry(mqtt_range_frame, textvariable=self.mqtt_min_var, width=8)
         self.mqtt_min_entry.grid(row=0, column=1, sticky="w", **pad)
-        ttk.Label(mqtt_range_frame, text="Max").grid(row=0, column=2, sticky="w", **pad)
+        self.mqtt_max_label = ttk.Label(mqtt_range_frame, text=self._tr("label.max"))
+        self.mqtt_max_label.grid(row=0, column=2, sticky="w", **pad)
         self.mqtt_max_entry = ttk.Entry(mqtt_range_frame, textvariable=self.mqtt_max_var, width=8)
         self.mqtt_max_entry.grid(row=0, column=3, sticky="w", **pad)
-        self.mqtt_invert_check = ttk.Checkbutton(mqtt_range_frame, text="Invert", variable=self.mqtt_invert_var)
+        self.mqtt_invert_check = ttk.Checkbutton(
+            mqtt_range_frame, text=self._tr("label.invert"), variable=self.mqtt_invert_var
+        )
         self.mqtt_invert_check.grid(row=0, column=4, sticky="w", **pad)
 
         actions_frame = ttk.Frame(right)
         actions_frame.pack(fill="x", **pad)
-        self.save_settings_btn = ttk.Button(actions_frame, text="Save Settings", command=self._persist_settings)
+        self.save_settings_btn = ttk.Button(actions_frame, text=self._tr("button.save_settings"), command=self._persist_settings)
         self.save_settings_btn.pack(side="right")
 
         self._configure_scales()
         self.offset_scale.set(self.position_offset_var.get())
         self._set_parameters_enabled(False)
+
+    def _tr(self, key: str, **kwargs) -> str:
+        lang = self.language_var.get() if hasattr(self, "language_var") else DEFAULT_LANGUAGE
+        bundle = I18N.get(lang, I18N[DEFAULT_LANGUAGE])
+        fallback = I18N[DEFAULT_LANGUAGE]
+        template = bundle.get(key, fallback.get(key, key))
+        try:
+            return template.format(**kwargs)
+        except Exception:
+            return template
+
+    def _language_label(self, lang: str) -> str:
+        return self._tr(f"language.{lang}")
+
+    def _language_id_from_label(self, label: str) -> str:
+        for lang in LANGUAGE_IDS:
+            if self._language_label(lang) == label:
+                return lang
+        return DEFAULT_LANGUAGE
+
+    def _source_label(self, source_id: str) -> str:
+        return self._tr(f"source.{source_id}")
+
+    def _source_id_from_label(self, label: str) -> str:
+        for source_id in SOURCE_IDS:
+            if self._source_label(source_id) == label:
+                return source_id
+        return SOURCE_MANUAL
+
+    def _effect_ids(self) -> tuple[str, ...]:
+        return (EFFECT_PARTIAL, EFFECT_FROM_SIDE, EFFECT_FROM_CENTER, EFFECT_TO_CENTER)
+
+    def _effect_label(self, effect_id: str) -> str:
+        return self._tr(f"effect.{effect_id}")
+
+    def _effect_id_from_label(self, label: str) -> str:
+        for effect_id in self._effect_ids():
+            if self._effect_label(effect_id) == label:
+                return effect_id
+        return EFFECT_PARTIAL
+
+    def _localize_source_message(self, source_id: str, message: str) -> str:
+        text = (message or "").strip()
+        if not text:
+            return text
+        if text == "Connecting...":
+            return self._tr("source.connecting")
+        if text == "Config is incomplete":
+            return self._tr("source.config_incomplete")
+        if text == "WS connected, authorizing":
+            return self._tr("source.ws_auth")
+        if text == "Subscribed to state changes":
+            return self._tr("source.ws_subscribed")
+        if text == "WS disconnected":
+            return self._tr("source.ws_disconnected")
+        if text == "Invalid min/max range":
+            return self._tr("source.invalid_min_max")
+        if text == "Connected and subscribed":
+            return self._tr("source.connected_subscribed")
+        if text == "Payload value is unknown":
+            return self._tr("source.payload_unknown")
+        if text.startswith("WS error: "):
+            return self._tr("source.ws_error", error=text[len("WS error: ") :])
+        if text.startswith("WS failed: "):
+            return self._tr("source.ws_failed", error=text[len("WS failed: ") :])
+        if text.startswith("Sensor value is unknown: "):
+            return self._tr("source.sensor_unknown", value=text[len("Sensor value is unknown: ") :])
+        if text.startswith("Out of range: "):
+            return self._tr("source.out_of_range", value=text[len("Out of range: ") :])
+        if text.startswith("Connect failed: "):
+            return self._tr("source.connect_failed", error=text[len("Connect failed: ") :])
+        if text.startswith("Connect rejected: "):
+            return self._tr("source.connect_rejected", code=text[len("Connect rejected: ") :])
+        if text.startswith("Disconnected: "):
+            return self._tr("source.disconnected", code=text[len("Disconnected: ") :])
+        return text
+
+    def _refresh_localized_ui(self):
+        self.title(self._tr("title"))
+        self.left_title_label.configure(text=self._tr("frame.devices"))
+        self.conn_frame.configure(text=self._tr("frame.connection"))
+        self.info_frame.configure(text=self._tr("frame.info"))
+        self.general_frame.configure(text=self._tr("frame.general_settings"))
+        self.source_frame.configure(text=self._tr("frame.data_source"))
+        self.manual_frame.configure(text=self._tr("frame.manual"))
+        self.ha_frame.configure(text=self._tr("frame.home_assistant"))
+        self.mqtt_frame.configure(text=self._tr("frame.mqtt"))
+        self.language_label.configure(text=self._tr("language"))
+        self.ip_label.configure(text=self._tr("label.ip"))
+        self.port_label.configure(text=self._tr("label.port"))
+        self.timeout_label.configure(text=self._tr("label.timeout"))
+        self.udp_port_label.configure(text=self._tr("label.udp_port"))
+        self.status_label.configure(text=self._tr("label.status"))
+        self.leds_label.configure(text=self._tr("label.leds"))
+        self.counted_position_label.configure(text=self._tr("label.counted_position"))
+        self.discovery_label.configure(text=self._tr("label.discovery"))
+        self.secrets_storage_label.configure(text=self._tr("label.secrets_storage"))
+        self.offset_label.configure(text=self._tr("label.offset"))
+        self.effect_label.configure(text=self._tr("label.effect"))
+        self.additional_settings_label.configure(text=self._tr("label.additional_settings"))
+        self.mode_label.configure(text=self._tr("label.mode"))
+        self.manual_position_label.configure(text=self._tr("label.manual_position"))
+        self.ha_status_caption_label.configure(text=self._tr("label.source_status"))
+        self.mqtt_status_caption_label.configure(text=self._tr("label.source_status"))
+        self.ha_last_raw_label.configure(text=self._tr("label.last_raw"))
+        self.ha_last_numeric_label.configure(text=self._tr("label.last_numeric"))
+        self.ha_last_position_label.configure(text=self._tr("label.last_position"))
+        self.ha_url_label.configure(text=self._tr("label.ha_url"))
+        self.ha_token_label.configure(text=self._tr("label.token"))
+        self.ha_entity_label.configure(text=self._tr("label.entity_id"))
+        self.ha_min_label.configure(text=self._tr("label.min"))
+        self.ha_max_label.configure(text=self._tr("label.max"))
+        self.ha_invert_check.configure(text=self._tr("label.invert"))
+        self.mqtt_last_raw_label.configure(text=self._tr("label.last_raw"))
+        self.mqtt_last_numeric_label.configure(text=self._tr("label.last_numeric"))
+        self.mqtt_last_position_label.configure(text=self._tr("label.last_position"))
+        self.mqtt_host_label.configure(text=self._tr("label.host"))
+        self.mqtt_port_label.configure(text=self._tr("label.port"))
+        self.mqtt_topic_label.configure(text=self._tr("label.topic"))
+        self.mqtt_username_label.configure(text=self._tr("label.username"))
+        self.mqtt_password_label.configure(text=self._tr("label.password"))
+        self.mqtt_tls_check.configure(text=self._tr("label.use_tls"))
+        self.mqtt_qos_label.configure(text=self._tr("label.qos"))
+        self.mqtt_min_label.configure(text=self._tr("label.min"))
+        self.mqtt_max_label.configure(text=self._tr("label.max"))
+        self.mqtt_invert_check.configure(text=self._tr("label.invert"))
+        self.save_settings_btn.configure(text=self._tr("button.save_settings"))
+        self.lit_label_var.set(self._tr("label.leds_each_side"))
+        self._advanced_params_btn_text.set(
+            self._tr("advanced.open") if self._advanced_params_open else self._tr("advanced.closed")
+        )
+        self.language_combo.configure(values=[self._language_label(code) for code in LANGUAGE_IDS])
+        self.language_display_var.set(self._language_label(self.language_var.get()))
+        self.source_mode_combo.configure(values=[self._source_label(source_id) for source_id in SOURCE_IDS])
+        self.source_display_var.set(self._source_label(self.source_mode_var.get()))
+        self.effect_mode_combo.configure(values=[self._effect_label(effect_id) for effect_id in self._effect_ids()])
+        self.effect_display_var.set(self._effect_label(self.effect_mode_var.get()))
+        self._set_secret_storage_status(from_settings=bool(self._secrets_in_settings or (not self._secret_store.available)))
+        self._update_counted_position()
+
+    def _on_language_change(self, _event=None):
+        lang = self._language_id_from_label(self.language_display_var.get())
+        if lang == self.language_var.get():
+            return
+        self.language_var.set(lang)
+        self._refresh_localized_ui()
+        self._persist_settings(silent=True)
 
     def _http_url(self, ip, path, port=None):
         if port is None:
@@ -513,10 +721,10 @@ class WledGui(tk.Tk):
 
     def _set_secret_storage_status(self, from_settings: bool):
         if from_settings:
-            self.secret_storage_var.set("settings.json (fallback)")
+            self.secret_storage_var.set(self._tr("status.secrets_fallback"))
             self.secret_storage_label.configure(foreground="#a12121")
             return
-        self.secret_storage_var.set("System keychain")
+        self.secret_storage_var.set(self._tr("status.secrets_keychain"))
         self.secret_storage_label.configure(foreground="#1f7a1f")
 
     def _toggle_advanced_params(self):
@@ -525,17 +733,17 @@ class WledGui(tk.Tk):
         self._advanced_params_open = not self._advanced_params_open
         if self._advanced_params_open:
             self.advanced_params_frame.grid(row=1, column=0, columnspan=3, sticky="ew")
-            self._advanced_params_btn_text.set("Additional parameters ▾")
+            self._advanced_params_btn_text.set(self._tr("advanced.open"))
             return
         self.advanced_params_frame.grid_remove()
-        self._advanced_params_btn_text.set("Additional parameters ▸")
+        self._advanced_params_btn_text.set(self._tr("advanced.closed"))
 
     def _set_parameters_enabled(self, enabled):
         state = "normal" if enabled else "disabled"
         if not enabled and self._advanced_params_open:
             self._advanced_params_open = False
             self.advanced_params_frame.grid_remove()
-            self._advanced_params_btn_text.set("Additional parameters ▸")
+            self._advanced_params_btn_text.set(self._tr("advanced.closed"))
         self.advanced_params_btn.configure(state=state)
         self.port_entry.configure(state=state)
         self.timeout_entry.configure(state=state)
@@ -545,10 +753,12 @@ class WledGui(tk.Tk):
         self._update_source_controls()
 
     def _update_source_controls(self):
-        connected = self._connected_ip is not None
+        _connected = self._connected_ip is not None
         source_mode = self.source_mode_var.get()
         effect_mode = self.effect_mode_var.get()
 
+        self.source_display_var.set(self._source_label(source_mode))
+        self.effect_display_var.set(self._effect_label(effect_mode))
         self.source_mode_combo.configure(state="readonly")
         self.effect_mode_combo.configure(state="readonly")
         if effect_mode == EFFECT_PARTIAL:
@@ -559,7 +769,7 @@ class WledGui(tk.Tk):
             self.additional_settings_label.grid_remove()
             self.partial_effect_frame.grid_remove()
             self.lit_scale.configure(state="disabled")
-        self.lit_label_var.set("LEDs each side:")
+        self.lit_label_var.set(self._tr("label.leds_each_side"))
         if source_mode == SOURCE_MANUAL:
             self.manual_frame.grid()
         else:
@@ -614,8 +824,8 @@ class WledGui(tk.Tk):
             self.mqtt_status_label.configure(foreground=_status_color(level))
 
     def _set_all_source_status_idle(self):
-        self._set_source_status(SOURCE_HA_WS, "Not active", "info")
-        self._set_source_status(SOURCE_MQTT, "Not active", "info")
+        self._set_source_status(SOURCE_HA_WS, self._tr("status.not_active"), "info")
+        self._set_source_status(SOURCE_MQTT, self._tr("status.not_active"), "info")
         self._clear_source_values(SOURCE_HA_WS)
         self._clear_source_values(SOURCE_MQTT)
 
@@ -639,11 +849,11 @@ class WledGui(tk.Tk):
     def connect(self):
         ip = self.ip_var.get().strip()
         if not ip:
-            self.status_var.set("Enter IP")
+            self.status_var.set(self._tr("status.enter_ip"))
             return
         current_port = int(self.port_var.get())
         if self._connected_ip == ip and self._connected_port == current_port:
-            self.status_var.set("Already connected")
+            self.status_var.set(self._tr("status.already_connected"))
             return
         if self._connected_ip:
             self.disconnect(show_status=False)
@@ -651,7 +861,7 @@ class WledGui(tk.Tk):
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._connected_ip = ip
         self._connected_port = current_port
-        self.status_var.set("UDP ready (enable Receive UDP Realtime in WLED Sync settings)")
+        self.status_var.set(self._tr("status.udp_ready"))
         self._set_parameters_enabled(True)
         self._update_devices(self._devices)
         self._load_led_count(ip, current_port)
@@ -672,24 +882,24 @@ class WledGui(tk.Tk):
         self._update_devices(self._devices)
         if show_status:
             if restored:
-                self.status_var.set("Disconnected: previous mode restored")
+                self.status_var.set(self._tr("status.disconnected_restored"))
             else:
-                self.status_var.set("Disconnected")
+                self.status_var.set(self._tr("status.disconnected"))
 
     def _start_discovery(self):
         if Zeroconf is None:
-            self.discovery_var.set("Unavailable")
-            self._set_status("mDNS not available. Install: pip install zeroconf")
+            self.discovery_var.set(self._tr("status.discovery_unavailable"))
+            self._set_status(self._tr("status.mdns_unavailable"))
             return
         try:
             self._zc = Zeroconf()
             self._listener = WledServiceListener(self)
             self._browser = ServiceBrowser(self._zc, "_wled._tcp.local.", self._listener)
-            self.discovery_var.set("Listening")
-            self._set_status("Listening for WLED via mDNS...")
+            self.discovery_var.set(self._tr("status.discovery_listening_short"))
+            self._set_status(self._tr("status.discovery_listening"))
         except Exception as e:
-            self.discovery_var.set("Failed")
-            self._set_status(f"Discovery start failed: {e}")
+            self.discovery_var.set(self._tr("status.discovery_failed_short"))
+            self._set_status(self._tr("status.discovery_failed", error=e))
 
     def _stop_discovery(self):
         if self._devices_sync_after_id is not None:
@@ -706,7 +916,7 @@ class WledGui(tk.Tk):
             except Exception:
                 pass
         self._zc = None
-        self.discovery_var.set("Stopped")
+        self.discovery_var.set(self._tr("status.discovery_stopped"))
 
     def _on_service_add_or_update(self, zc, service_type, name):
         info = zc.get_service_info(service_type, name, timeout=1500)
@@ -748,7 +958,7 @@ class WledGui(tk.Tk):
                 dedup[key] = (disp, ip, port)
         devices = sorted(dedup.values(), key=lambda item: (item[0].lower(), item[1], item[2]))
         self._update_devices(devices)
-        self.discovery_var.set(f"{len(devices)} device(s)")
+        self.discovery_var.set(self._tr("status.discovery_devices_count", count=len(devices)))
 
     def _update_devices(self, devices):
         prev_key = self._selected_device_key
@@ -762,11 +972,11 @@ class WledGui(tk.Tk):
             if is_connected:
                 self.device_list.itemconfig(idx, foreground="#1aa34a")
         if not self._devices:
-            self.device_list.insert(tk.END, "No devices found")
+            self.device_list.insert(tk.END, self._tr("status.no_devices_found"))
             self._selected_device_key = None
             if self._connected_ip:
                 self.disconnect(show_status=False)
-                self.status_var.set("Connected device disappeared")
+                self.status_var.set(self._tr("status.connected_device_disappeared"))
             return
 
         selected_idx = None
@@ -791,7 +1001,7 @@ class WledGui(tk.Tk):
             ip == self._connected_ip and port == self._connected_port for _, ip, port in self._devices
         ):
             self.disconnect(show_status=False)
-            self.status_var.set("Connected device disappeared")
+            self.status_var.set(self._tr("status.connected_device_disappeared"))
 
     def _on_device_click(self, evt):
         if not self._devices:
@@ -822,7 +1032,7 @@ class WledGui(tk.Tk):
             was_same_device = self._connected_ip == ip and self._connected_port == port
             self.disconnect()
             if was_same_device:
-                self.status_var.set(f"Disconnected: {name} ({ip}:{port})")
+                self.status_var.set(self._tr("status.disconnected_device", name=name, ip=ip, port=port))
             return
         self.connect()
 
@@ -832,14 +1042,14 @@ class WledGui(tk.Tk):
             leds = info.get("leds", {}) if isinstance(info, dict) else {}
             count = leds.get("count")
             if not isinstance(count, int) or count <= 0:
-                raise ValueError(f"LED count not found (count={count})")
+                raise ValueError(self._tr("status.led_count_not_found", count=count))
             self.total_leds_var.set(int(count))
             if self.lit_count_var.get() == 0:
                 self.lit_count_var.set(max(1, int(count * 0.1)))
             self._configure_scales()
-            self.status_var.set(f"Connected (total LEDs: {count})")
+            self.status_var.set(self._tr("status.connected_total_leds", count=count))
         except Exception as e:
-            self.status_var.set(f"LED read failed: {e}")
+            self.status_var.set(self._tr("status.led_read_failed", error=e))
 
     def _configure_scales(self):
         actual_total = self.total_leds_var.get()
@@ -910,12 +1120,12 @@ class WledGui(tk.Tk):
 
     def _update_counted_position(self):
         if self._source_position_percent is None:
-            self.counted_position_var.set("Недоступно")
+            self.counted_position_var.set(self._tr("status.counted_unavailable"))
             return
         src = self._source_position_percent
         out = self._object_position_percent
         offset = self.position_offset_var.get()
-        self.counted_position_var.set(f"{out:.1f}% (src {src:.1f}% + offset {offset:+d}%)")
+        self.counted_position_var.set(self._tr("status.counted_position", out=out, src=src, offset=offset))
 
     def _clear_segment_with_fade(self):
         self._object_present = False
@@ -1078,7 +1288,7 @@ class WledGui(tk.Tk):
 
     def _send_drgb_frame_levels(self, total, levels):
         if total > 490:
-            self.status_var.set("DRGB limit is 490 LEDs (use DNRGB if needed)")
+            self.status_var.set(self._tr("status.drgb_limit"))
             return
 
         try:
@@ -1098,9 +1308,9 @@ class WledGui(tk.Tk):
                     ]
                 )
             self._sock.sendto(pkt, (ip, port))
-            self.status_var.set("OK")
+            self.status_var.set(self._tr("status.ok"))
         except Exception as e:
-            self.status_var.set(f"Send failed: {e}")
+            self.status_var.set(self._tr("status.send_failed", error=e))
 
     def _save_current_mode(self, ip, port):
         self._saved_mode_ip = None
@@ -1114,7 +1324,7 @@ class WledGui(tk.Tk):
                 self._saved_mode_port = port
                 self._saved_mode_state = payload
         except Exception as e:
-            self.status_var.set(f"Mode save failed: {e}")
+            self.status_var.set(self._tr("status.mode_save_failed", error=e))
 
     def _build_restore_payload(self, state):
         if not isinstance(state, dict):
@@ -1138,7 +1348,7 @@ class WledGui(tk.Tk):
             http_post_json(self._http_url(ip, "/json/state", port), state, self.timeout_var.get())
             return True
         except Exception as e:
-            self.status_var.set(f"Mode restore failed: {e}")
+            self.status_var.set(self._tr("status.mode_restore_failed", error=e))
             return False
 
     def _teardown_connection(self):
@@ -1152,13 +1362,14 @@ class WledGui(tk.Tk):
         self._connected_port = None
 
     def _on_source_mode_change(self, _event=None):
+        self.source_mode_var.set(self._source_id_from_label(self.source_display_var.get()))
         self._update_source_controls()
         self._persist_settings(silent=True)
         if self._connected_ip:
             self._restart_source()
 
     def _on_effect_mode_change(self, _event=None):
-        self.effect_mode_var.set(_effect_id_from_label(self.effect_display_var.get()))
+        self.effect_mode_var.set(self._effect_id_from_label(self.effect_display_var.get()))
         self._update_source_controls()
         self._persist_settings(silent=True)
         if not self._connected_ip:
@@ -1186,7 +1397,7 @@ class WledGui(tk.Tk):
         source_mode = self.source_mode_var.get()
         self._set_all_source_status_idle()
         if source_mode in (SOURCE_HA_WS, SOURCE_MQTT):
-            self._set_source_status(source_mode, "Starting...", "info")
+            self._set_source_status(source_mode, self._tr("status.source_starting"), "info")
         self._active_source = build_source(source_mode, self._source_config_by_id(source_mode))
         self._active_source.start()
         if source_mode == SOURCE_MANUAL:
@@ -1209,7 +1420,7 @@ class WledGui(tk.Tk):
             except Exception:
                 pass
         if active_mode in (SOURCE_HA_WS, SOURCE_MQTT):
-            self._set_source_status(active_mode, "Stopped", "info")
+            self._set_source_status(active_mode, self._tr("status.source_stopped"), "info")
             self._object_present = False
             self._presence_lost_at = None
             self._source_position_percent = None
@@ -1242,10 +1453,11 @@ class WledGui(tk.Tk):
                     if mode in (SOURCE_HA_WS, SOURCE_MQTT) and self._presence_lost_at is None:
                         self._presence_lost_at = now
                 if update.message:
+                    localized_msg = self._localize_source_message(mode, update.message)
                     if mode in (SOURCE_HA_WS, SOURCE_MQTT):
-                        self._set_source_status(mode, update.message, update.status_level)
+                        self._set_source_status(mode, localized_msg, update.status_level)
                     if update.status_level == "error":
-                        self.status_var.set(update.message)
+                        self.status_var.set(localized_msg)
             mode = self.source_mode_var.get()
             if mode in (SOURCE_HA_WS, SOURCE_MQTT) and self._presence_lost_at is not None:
                 if (now - self._presence_lost_at) * 1000.0 >= PRESENCE_RELEASE_MS:
@@ -1292,6 +1504,7 @@ class WledGui(tk.Tk):
             ha_cfg["token"] = ""
             mqtt_cfg["password"] = ""
         return {
+            "language": self.language_var.get(),
             "source_mode": self.source_mode_var.get(),
             "leds_each_side": int(self.lit_count_var.get()),
             "lit_count": int(self.lit_count_var.get()),
@@ -1313,11 +1526,11 @@ class WledGui(tk.Tk):
             self._set_secret_storage_status(from_settings=store_plain_secrets)
             if not silent:
                 if store_plain_secrets:
-                    self.status_var.set("Settings saved (plain secrets fallback)")
+                    self.status_var.set(self._tr("status.settings_saved_plain"))
                 else:
-                    self.status_var.set("Settings saved")
+                    self.status_var.set(self._tr("status.settings_saved"))
         except Exception as exc:
-            self.status_var.set(f"Settings save failed: {exc}")
+            self.status_var.set(self._tr("status.settings_save_failed", error=exc))
 
     def _on_close(self):
         self.unbind_all("<MouseWheel>")
@@ -1355,15 +1568,6 @@ def _merge_source_configs(defaults: dict, loaded: dict) -> dict:
             continue
         merged[source_id] = _deep_merge_dict(merged[source_id], cfg)
     return merged
-
-
-def _effect_id_from_label(label: str) -> str:
-    for effect_id, effect_label in EFFECT_LABELS.items():
-        if effect_label == label:
-            return effect_id
-    if label in EFFECT_LABELS:
-        return label
-    return EFFECT_PARTIAL
 
 
 def _ordered_from_center(total: int) -> list[int]:

@@ -10,6 +10,7 @@ from .control_sources import SOURCE_IDS, default_sources_config
 SETTINGS_FILE = "settings.json"
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
+    "language": "en",
     "source_mode": "manual",
     "effect_mode": "partial",
     "leds_each_side": 1,
