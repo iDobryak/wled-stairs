@@ -1,20 +1,20 @@
 {
-  "source_mode": "home_assistant_ws",
+  "source_mode": "manual",
   "effect_mode": "partial",
-  "leds_each_side": 16,
-  "partial_leds_each_side": 16,
-  "position_offset_percent": -9,
-  "lit_count": 16,
+  "leds_each_side": 1,
+  "partial_leds_each_side": 1,
+  "position_offset_percent": 0,
+  "lit_count": 1,
   "position_percent": 0,
   "sources": {
     "manual": {},
     "home_assistant_ws": {
       "url": "http://homeassistant.local:8123",
-      "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiI1Zjg3MWY3MDIzOWU0YzExOGEyMzM4YTk4MjZmM2U1YSIsImlhdCI6MTc3MDQyMDc3OSwiZXhwIjoyMDg1NzgwNzc5fQ.tgjS7uafdcST8WrbqfFo4JcM3jYfrfo2J_oQXqDeKfU",
-      "entity_id": "sensor.hc_sr04_distance",
-      "min_value": 10.0,
-      "max_value": 380.0,
-      "invert": true
+      "token": "",
+      "entity_id": "sensor.stair_distance",
+      "min_value": 0.0,
+      "max_value": 400.0,
+      "invert": false
     },
     "mqtt": {
       "host": "localhost",

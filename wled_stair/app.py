@@ -253,20 +253,24 @@ class WledGui(tk.Tk):
         self.udp_port_entry = ttk.Entry(self.advanced_params_frame, textvariable=self.udp_port_var, width=8)
         self.udp_port_entry.grid(row=1, column=1, sticky="ew", **pad)
 
-        summary_frame = ttk.Frame(right)
-        summary_frame.pack(fill="x", **pad)
-        summary_frame.columnconfigure(1, weight=1)
-        ttk.Label(summary_frame, text="Status:").grid(row=0, column=0, sticky="w")
+        info_frame = ttk.LabelFrame(right, text="INFO")
+        info_frame.pack(fill="x", **pad)
+        info_frame.columnconfigure(1, weight=1)
+        ttk.Label(info_frame, text="Status:").grid(row=0, column=0, sticky="w")
         ttk.Label(
-            summary_frame, textvariable=self.status_var, anchor="w", width=36
+            info_frame, textvariable=self.status_var, anchor="w", width=36
         ).grid(row=0, column=1, sticky="ew", padx=(4, 10))
-        ttk.Label(summary_frame, text="LEDs:").grid(row=0, column=2, sticky="w")
-        ttk.Label(summary_frame, textvariable=self.total_leds_var).grid(
-            row=0, column=3, sticky="w", padx=(4, 10)
+        ttk.Label(info_frame, text="LEDs:").grid(row=1, column=0, sticky="w")
+        ttk.Label(info_frame, textvariable=self.total_leds_var).grid(
+            row=1, column=1, sticky="w", padx=(4, 10)
         )
-        ttk.Label(summary_frame, text="Discovery:").grid(row=0, column=4, sticky="w")
-        ttk.Label(summary_frame, textvariable=self.discovery_var).grid(
-            row=0, column=5, sticky="w", padx=(4, 0)
+        ttk.Label(info_frame, text="Counted Position:").grid(row=2, column=0, sticky="w")
+        ttk.Label(info_frame, textvariable=self.counted_position_var).grid(
+            row=2, column=1, sticky="w", padx=(4, 10)
+        )
+        ttk.Label(info_frame, text="Discovery:").grid(row=1, column=2, sticky="w")
+        ttk.Label(info_frame, textvariable=self.discovery_var).grid(
+            row=1, column=3, sticky="w", padx=(4, 0)
         )
 
         general_frame = ttk.LabelFrame(right, text="General Settings")
@@ -291,8 +295,10 @@ class WledGui(tk.Tk):
         self.effect_mode_combo.grid(row=1, column=1, sticky="ew", **pad)
         self.effect_mode_combo.bind("<<ComboboxSelected>>", self._on_effect_mode_change)
 
-        self.partial_effect_frame = ttk.LabelFrame(general_frame, text="Частичная подсветка")
-        self.partial_effect_frame.grid(row=2, column=0, columnspan=3, sticky="ew", padx=8, pady=(4, 6))
+        self.additional_settings_label = ttk.Label(general_frame, text="Дополнительные настройки")
+        self.additional_settings_label.grid(row=2, column=0, columnspan=3, sticky="w", padx=8, pady=(4, 0))
+        self.partial_effect_frame = ttk.Frame(general_frame)
+        self.partial_effect_frame.grid(row=3, column=0, columnspan=3, sticky="ew", padx=8, pady=(0, 6))
         self.partial_effect_frame.columnconfigure(1, weight=1)
         self.lit_label = ttk.Label(self.partial_effect_frame, textvariable=self.lit_label_var)
         self.lit_label.grid(row=0, column=0, sticky="w", **pad)
@@ -318,11 +324,8 @@ class WledGui(tk.Tk):
         self.source_mode_combo.grid(row=0, column=1, sticky="ew", **pad)
         self.source_mode_combo.bind("<<ComboboxSelected>>", self._on_source_mode_change)
 
-        ttk.Label(source_frame, text="Counted Position:").grid(row=1, column=0, sticky="w", **pad)
-        ttk.Label(source_frame, textvariable=self.counted_position_var).grid(row=1, column=1, sticky="w", **pad)
-
         self.manual_frame = ttk.LabelFrame(source_frame, text="Manual Input")
-        self.manual_frame.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 6))
+        self.manual_frame.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 6))
         self.manual_frame.columnconfigure(1, weight=1)
         ttk.Label(self.manual_frame, text="Position (0-100%):").grid(row=0, column=0, sticky="w", **pad)
         self.pos_scale = ttk.Scale(
@@ -333,7 +336,7 @@ class WledGui(tk.Tk):
         self.pos_value_label.grid(row=0, column=2, sticky="w", **pad)
 
         self.ha_frame = ttk.LabelFrame(source_frame, text="Home Assistant")
-        self.ha_frame.grid(row=3, column=0, columnspan=2, sticky="ew", padx=8, pady=(4, 6))
+        self.ha_frame.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=(4, 6))
         self.ha_frame.columnconfigure(1, weight=1)
 
         ttk.Label(self.ha_frame, text="Status").grid(row=0, column=0, sticky="w", **pad)
@@ -373,7 +376,7 @@ class WledGui(tk.Tk):
         self.ha_invert_check.grid(row=0, column=4, sticky="w", **pad)
 
         self.mqtt_frame = ttk.LabelFrame(source_frame, text="MQTT")
-        self.mqtt_frame.grid(row=4, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 6))
+        self.mqtt_frame.grid(row=3, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 6))
         self.mqtt_frame.columnconfigure(1, weight=1)
 
         ttk.Label(self.mqtt_frame, text="Status").grid(row=0, column=0, sticky="w", **pad)
@@ -506,9 +509,11 @@ class WledGui(tk.Tk):
         self.source_mode_combo.configure(state="readonly" if connected else "disabled")
         self.effect_mode_combo.configure(state="readonly" if connected else "disabled")
         if effect_mode == EFFECT_PARTIAL:
+            self.additional_settings_label.grid()
             self.partial_effect_frame.grid()
             self.lit_scale.configure(state="normal" if connected else "disabled")
         else:
+            self.additional_settings_label.grid_remove()
             self.partial_effect_frame.grid_remove()
             self.lit_scale.configure(state="disabled")
         self.lit_label_var.set("LEDs each side:")
