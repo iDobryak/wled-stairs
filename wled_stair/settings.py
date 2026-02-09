@@ -11,7 +11,11 @@ SETTINGS_FILE = "settings.json"
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "source_mode": "manual",
-    "lit_count": 10,
+    "effect_mode": "partial",
+    "leds_each_side": 1,
+    "partial_leds_each_side": 1,
+    "position_offset_percent": 0,
+    "lit_count": 1,
     "position_percent": 0,
     "sources": default_sources_config(),
 }

@@ -1,15 +1,19 @@
 {
   "source_mode": "home_assistant_ws",
-  "lit_count": 4,
-  "position_percent": 23,
+  "effect_mode": "partial",
+  "leds_each_side": 16,
+  "partial_leds_each_side": 16,
+  "position_offset_percent": -9,
+  "lit_count": 16,
+  "position_percent": 0,
   "sources": {
     "manual": {},
     "home_assistant_ws": {
       "url": "http://homeassistant.local:8123",
-      "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJjODk3OWYzZjU2OWI0NDk5YTM1YzYzNDBiZTg0MGNmMyIsImlhdCI6MTc3MDQxNzM4OSwiZXhwIjoyMDg1Nzc3Mzg5fQ.fWp62_37JhHWyGxV09vBKsJwxAfqlvXmgBKTjfZ7XGo",
+      "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiI1Zjg3MWY3MDIzOWU0YzExOGEyMzM4YTk4MjZmM2U1YSIsImlhdCI6MTc3MDQyMDc3OSwiZXhwIjoyMDg1NzgwNzc5fQ.tgjS7uafdcST8WrbqfFo4JcM3jYfrfo2J_oQXqDeKfU",
       "entity_id": "sensor.hc_sr04_distance",
-      "min_value": 30.0,
-      "max_value": 350.0,
+      "min_value": 10.0,
+      "max_value": 380.0,
       "invert": true
     },
     "mqtt": {

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import socket
+import time
 import urllib.request
 import tkinter as tk
 from copy import deepcopy
@@ -34,6 +35,20 @@ WINDOW_MIN_HEIGHT = 620
 SOURCE_MANUAL = "manual"
 SOURCE_HA_WS = "home_assistant_ws"
 SOURCE_MQTT = "mqtt"
+EFFECT_PARTIAL = "partial"
+EFFECT_FROM_SIDE = "from_side"
+EFFECT_FROM_CENTER = "from_center"
+EFFECT_TO_CENTER = "to_center"
+EFFECT_RAMP_MS = 4000
+PRESENCE_RELEASE_MS = 3000
+OFFSET_MIN = -50
+OFFSET_MAX = 50
+EFFECT_LABELS = {
+    EFFECT_PARTIAL: "Частичная подсветка",
+    EFFECT_FROM_SIDE: "Подстветка со стороны",
+    EFFECT_FROM_CENTER: "Подстветка от цента",
+    EFFECT_TO_CENTER: "Подстветка к центру",
+}
 
 
 def http_json(url, timeout):
@@ -90,11 +105,22 @@ class WledGui(tk.Tk):
         self.timeout_var = tk.DoubleVar(value=DEFAULT_TIMEOUT)
         self.udp_port_var = tk.IntVar(value=DEFAULT_UDP_PORT)
         self.total_leds_var = tk.IntVar(value=0)
-        self.lit_count_var = tk.IntVar(value=int(self._settings.get("lit_count", 10)))
+        partial_leds_default = self._settings.get(
+            "leds_each_side",
+            self._settings.get("partial_leds_each_side", self._settings.get("lit_count", 1)),
+        )
+        self.lit_count_var = tk.IntVar(value=int(partial_leds_default))
         self.pos_var = tk.IntVar(value=int(self._settings.get("position_percent", 0)))
         self.status_var = tk.StringVar(value="Listening for WLED via mDNS...")
         self.discovery_var = tk.StringVar(value="Starting...")
         self.source_mode_var = tk.StringVar(value=source_mode)
+        self.effect_mode_var = tk.StringVar(value=self._settings.get("effect_mode", EFFECT_PARTIAL))
+        if self.effect_mode_var.get() not in EFFECT_LABELS:
+            self.effect_mode_var.set(EFFECT_PARTIAL)
+        self.effect_display_var = tk.StringVar(value=EFFECT_LABELS[self.effect_mode_var.get()])
+        self.position_offset_var = tk.IntVar(value=int(self._settings.get("position_offset_percent", 0)))
+        self.lit_label_var = tk.StringVar(value="LEDs each side:")
+        self.counted_position_var = tk.StringVar(value="-")
         self.ha_source_status_var = tk.StringVar(value="Not active")
         self.mqtt_source_status_var = tk.StringVar(value="Not active")
         self.ha_raw_value_var = tk.StringVar(value="-")
@@ -142,12 +168,19 @@ class WledGui(tk.Tk):
         self._should_turn_on = []
         self._should_turn_off = []
         self._anim_after_id = None
+        self._effect_progress_after_id = None
         self._devices_sync_after_id = None
         self._source_poll_after_id = None
         self._zc = None
         self._browser = None
         self._listener = None
         self._active_source = build_source(SOURCE_MANUAL, {})
+        self._object_present = False
+        self._object_position_percent = float(self.pos_var.get())
+        self._effect_started_at = 0.0
+        self._effect_side = "left"
+        self._presence_lost_at = None
+        self._source_position_percent = None
 
         self._build_ui()
         self._set_all_source_status_idle()
@@ -164,8 +197,25 @@ class WledGui(tk.Tk):
 
         left = ttk.LabelFrame(root, text="Devices")
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
-        right = ttk.Frame(root)
-        right.grid(row=0, column=1, sticky="nsew")
+        right_container = ttk.Frame(root)
+        right_container.grid(row=0, column=1, sticky="nsew")
+        right_container.columnconfigure(0, weight=1)
+        right_container.rowconfigure(0, weight=1)
+
+        self.right_canvas = tk.Canvas(right_container, highlightthickness=0)
+        self.right_canvas.grid(row=0, column=0, sticky="nsew")
+        self.right_scrollbar = ttk.Scrollbar(
+            right_container, orient="vertical", command=self.right_canvas.yview
+        )
+        self.right_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.right_canvas.configure(yscrollcommand=self.right_scrollbar.set)
+
+        right = ttk.Frame(self.right_canvas)
+        self._right_canvas_window = self.right_canvas.create_window((0, 0), window=right, anchor="nw")
+        right.bind("<Configure>", self._on_right_frame_configure)
+        self.right_canvas.bind("<Configure>", self._on_right_canvas_configure)
+        self.right_canvas.bind("<Enter>", self._bind_right_mousewheel)
+        self.right_canvas.bind("<Leave>", self._unbind_right_mousewheel)
         root.columnconfigure(0, weight=3, minsize=300)
         root.columnconfigure(1, weight=4, minsize=620)
         root.rowconfigure(0, weight=1)
@@ -219,27 +269,39 @@ class WledGui(tk.Tk):
             row=0, column=5, sticky="w", padx=(4, 0)
         )
 
-        control_frame = ttk.LabelFrame(right, text="Control")
-        control_frame.pack(fill="x", **pad)
+        general_frame = ttk.LabelFrame(right, text="General Settings")
+        general_frame.pack(fill="x", **pad)
+        general_frame.columnconfigure(1, weight=1)
+        ttk.Label(general_frame, text="Offset (-50..50)%:").grid(row=0, column=0, sticky="w", **pad)
+        self.offset_scale = ttk.Scale(
+            general_frame, from_=OFFSET_MIN, to=OFFSET_MAX, orient="horizontal", command=self._on_offset_change
+        )
+        self.offset_scale.grid(row=0, column=1, sticky="ew", **pad)
+        self.offset_value_label = ttk.Label(general_frame, textvariable=self.position_offset_var)
+        self.offset_value_label.grid(row=0, column=2, sticky="w", **pad)
 
-        ttk.Label(control_frame, text="Lit LEDs:").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Label(general_frame, text="Effect:").grid(row=1, column=0, sticky="w", **pad)
+        self.effect_mode_combo = ttk.Combobox(
+            general_frame,
+            textvariable=self.effect_display_var,
+            values=[EFFECT_LABELS[key] for key in EFFECT_LABELS],
+            state="readonly",
+            width=30,
+        )
+        self.effect_mode_combo.grid(row=1, column=1, sticky="ew", **pad)
+        self.effect_mode_combo.bind("<<ComboboxSelected>>", self._on_effect_mode_change)
+
+        self.partial_effect_frame = ttk.LabelFrame(general_frame, text="Частичная подсветка")
+        self.partial_effect_frame.grid(row=2, column=0, columnspan=3, sticky="ew", padx=8, pady=(4, 6))
+        self.partial_effect_frame.columnconfigure(1, weight=1)
+        self.lit_label = ttk.Label(self.partial_effect_frame, textvariable=self.lit_label_var)
+        self.lit_label.grid(row=0, column=0, sticky="w", **pad)
         self.lit_scale = ttk.Scale(
-            control_frame, from_=0, to=1, orient="horizontal", command=self._on_lit_change
+            self.partial_effect_frame, from_=0, to=1, orient="horizontal", command=self._on_lit_change
         )
         self.lit_scale.grid(row=0, column=1, sticky="ew", **pad)
-        self.lit_value_label = ttk.Label(control_frame, textvariable=self.lit_count_var)
+        self.lit_value_label = ttk.Label(self.partial_effect_frame, textvariable=self.lit_count_var)
         self.lit_value_label.grid(row=0, column=2, sticky="w", **pad)
-
-        ttk.Label(control_frame, text="Position (0-100%):").grid(
-            row=1, column=0, sticky="w", **pad
-        )
-        self.pos_scale = ttk.Scale(
-            control_frame, from_=0, to=100, orient="horizontal", command=self._on_pos_change
-        )
-        self.pos_scale.grid(row=1, column=1, sticky="ew", **pad)
-        self.pos_value_label = ttk.Label(control_frame, textvariable=self.pos_var)
-        self.pos_value_label.grid(row=1, column=2, sticky="w", **pad)
-        control_frame.columnconfigure(1, weight=1)
 
         source_frame = ttk.LabelFrame(right, text="Data Source")
         source_frame.pack(fill="x", **pad)
@@ -256,8 +318,22 @@ class WledGui(tk.Tk):
         self.source_mode_combo.grid(row=0, column=1, sticky="ew", **pad)
         self.source_mode_combo.bind("<<ComboboxSelected>>", self._on_source_mode_change)
 
+        ttk.Label(source_frame, text="Counted Position:").grid(row=1, column=0, sticky="w", **pad)
+        ttk.Label(source_frame, textvariable=self.counted_position_var).grid(row=1, column=1, sticky="w", **pad)
+
+        self.manual_frame = ttk.LabelFrame(source_frame, text="Manual Input")
+        self.manual_frame.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 6))
+        self.manual_frame.columnconfigure(1, weight=1)
+        ttk.Label(self.manual_frame, text="Position (0-100%):").grid(row=0, column=0, sticky="w", **pad)
+        self.pos_scale = ttk.Scale(
+            self.manual_frame, from_=0, to=100, orient="horizontal", command=self._on_pos_change
+        )
+        self.pos_scale.grid(row=0, column=1, sticky="ew", **pad)
+        self.pos_value_label = ttk.Label(self.manual_frame, textvariable=self.pos_var)
+        self.pos_value_label.grid(row=0, column=2, sticky="w", **pad)
+
         self.ha_frame = ttk.LabelFrame(source_frame, text="Home Assistant")
-        self.ha_frame.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8, pady=(4, 6))
+        self.ha_frame.grid(row=3, column=0, columnspan=2, sticky="ew", padx=8, pady=(4, 6))
         self.ha_frame.columnconfigure(1, weight=1)
 
         ttk.Label(self.ha_frame, text="Status").grid(row=0, column=0, sticky="w", **pad)
@@ -297,7 +373,7 @@ class WledGui(tk.Tk):
         self.ha_invert_check.grid(row=0, column=4, sticky="w", **pad)
 
         self.mqtt_frame = ttk.LabelFrame(source_frame, text="MQTT")
-        self.mqtt_frame.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 6))
+        self.mqtt_frame.grid(row=4, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 6))
         self.mqtt_frame.columnconfigure(1, weight=1)
 
         ttk.Label(self.mqtt_frame, text="Status").grid(row=0, column=0, sticky="w", **pad)
@@ -358,12 +434,41 @@ class WledGui(tk.Tk):
         self.save_settings_btn.pack(side="right")
 
         self._configure_scales()
+        self.offset_scale.set(self.position_offset_var.get())
         self._set_parameters_enabled(False)
 
     def _http_url(self, ip, path, port=None):
         if port is None:
             port = self.port_var.get()
         return f"http://{ip}:{port}{path}"
+
+    def _on_right_frame_configure(self, _event):
+        self.right_canvas.configure(scrollregion=self.right_canvas.bbox("all"))
+
+    def _on_right_canvas_configure(self, event):
+        self.right_canvas.itemconfigure(self._right_canvas_window, width=event.width)
+
+    def _bind_right_mousewheel(self, _event):
+        self.bind_all("<MouseWheel>", self._on_right_mousewheel)
+        self.bind_all("<Button-4>", self._on_right_mousewheel)
+        self.bind_all("<Button-5>", self._on_right_mousewheel)
+
+    def _unbind_right_mousewheel(self, _event):
+        self.unbind_all("<MouseWheel>")
+        self.unbind_all("<Button-4>")
+        self.unbind_all("<Button-5>")
+
+    def _on_right_mousewheel(self, event):
+        delta = 0
+        if hasattr(event, "num") and event.num in (4, 5):
+            delta = -1 if event.num == 4 else 1
+        elif getattr(event, "delta", 0):
+            if abs(event.delta) >= 120:
+                delta = int(-event.delta / 120)
+            else:
+                delta = -1 if event.delta > 0 else 1
+        if delta != 0:
+            self.right_canvas.yview_scroll(delta, "units")
 
     def _set_status(self, text):
         self.after(0, lambda: self.status_var.set(text))
@@ -389,15 +494,29 @@ class WledGui(tk.Tk):
         self.port_entry.configure(state=state)
         self.timeout_entry.configure(state=state)
         self.udp_port_entry.configure(state=state)
-        self.lit_scale.configure(state=state)
+        self.effect_mode_combo.configure(state="readonly" if enabled else "disabled")
+        self.offset_scale.configure(state=state)
         self._update_source_controls()
 
     def _update_source_controls(self):
         connected = self._connected_ip is not None
         source_mode = self.source_mode_var.get()
+        effect_mode = self.effect_mode_var.get()
 
         self.source_mode_combo.configure(state="readonly" if connected else "disabled")
-        self.pos_scale.configure(state="disabled" if (not connected or source_mode != SOURCE_MANUAL) else "normal")
+        self.effect_mode_combo.configure(state="readonly" if connected else "disabled")
+        if effect_mode == EFFECT_PARTIAL:
+            self.partial_effect_frame.grid()
+            self.lit_scale.configure(state="normal" if connected else "disabled")
+        else:
+            self.partial_effect_frame.grid_remove()
+            self.lit_scale.configure(state="disabled")
+        self.lit_label_var.set("LEDs each side:")
+        if source_mode == SOURCE_MANUAL:
+            self.manual_frame.grid()
+        else:
+            self.manual_frame.grid_remove()
+        self.pos_scale.configure(state="normal" if (connected and source_mode == SOURCE_MANUAL) else "disabled")
 
         if source_mode == SOURCE_HA_WS:
             self.ha_frame.grid()
@@ -492,6 +611,8 @@ class WledGui(tk.Tk):
 
     def disconnect(self, show_status=True):
         self._stop_source()
+        self._object_present = False
+        self._presence_lost_at = None
         restored = self._restore_previous_mode()
         self._cancel_animation_jobs()
         self._led_levels = []
@@ -673,8 +794,14 @@ class WledGui(tk.Tk):
             self.status_var.set(f"LED read failed: {e}")
 
     def _configure_scales(self):
-        total = max(1, self.total_leds_var.get())
-        lit = max(0, min(self.lit_count_var.get(), total))
+        actual_total = self.total_leds_var.get()
+        if actual_total > 0:
+            total = actual_total
+            lit = max(0, min(self.lit_count_var.get(), total))
+        else:
+            # Before device info is loaded keep the configured value instead of clamping to 1.
+            lit = max(1, int(self.lit_count_var.get()))
+            total = max(1, lit)
         pos = max(0, min(self.pos_var.get(), 100))
         self.lit_count_var.set(lit)
         self.pos_var.set(pos)
@@ -686,7 +813,8 @@ class WledGui(tk.Tk):
         if self.total_leds_var.get() <= 0:
             return
         self.lit_count_var.set(int(float(self.lit_scale.get())))
-        self._apply_segment()
+        if self.effect_mode_var.get() == EFFECT_PARTIAL:
+            self._apply_effect()
 
     def _on_pos_change(self, _val):
         self.pos_var.set(int(float(self.pos_scale.get())))
@@ -694,17 +822,57 @@ class WledGui(tk.Tk):
             return
         if self.source_mode_var.get() != SOURCE_MANUAL:
             return
-        self._apply_segment()
+        manual_position = float(self.pos_var.get())
+        if self._is_manual_position_absent(manual_position):
+            self._source_position_percent = None
+            self._update_counted_position()
+            if self._presence_lost_at is None:
+                self._presence_lost_at = time.monotonic()
+            return
+        self._handle_new_position(manual_position)
 
     def _apply_position_percent(self, percent):
-        clamped = max(0, min(100, int(round(percent))))
-        self._updating_from_source = True
-        self.pos_var.set(clamped)
-        self.pos_scale.set(clamped)
-        self._updating_from_source = False
-        self._apply_segment()
+        self._handle_new_position(percent)
+
+    def _on_offset_change(self, _val):
+        offset = int(round(float(self.offset_scale.get())))
+        offset = max(OFFSET_MIN, min(OFFSET_MAX, offset))
+        self.position_offset_var.set(offset)
+        self._persist_settings(silent=True)
+        if self._source_position_percent is not None:
+            self._handle_new_position(self._source_position_percent)
+
+    def _handle_new_position(self, source_position_percent: float):
+        source_clamped = max(0.0, min(100.0, float(source_position_percent)))
+        adjusted = source_clamped + float(self.position_offset_var.get())
+        adjusted_clamped = max(0.0, min(100.0, adjusted))
+        self._source_position_percent = source_clamped
+        self._object_position_percent = adjusted_clamped
+        self._presence_lost_at = None
+        self._update_counted_position()
+        if self.source_mode_var.get() == SOURCE_MANUAL:
+            manual_pos = int(round(source_clamped))
+            self._updating_from_source = True
+            self.pos_var.set(manual_pos)
+            self.pos_scale.set(manual_pos)
+            self._updating_from_source = False
+        self._start_object_presence()
+        self._apply_effect()
+        self._schedule_effect_progress_if_needed()
+
+    def _update_counted_position(self):
+        if self._source_position_percent is None:
+            self.counted_position_var.set("Недоступно")
+            return
+        src = self._source_position_percent
+        out = self._object_position_percent
+        offset = self.position_offset_var.get()
+        self.counted_position_var.set(f"{out:.1f}% (src {src:.1f}% + offset {offset:+d}%)")
 
     def _clear_segment_with_fade(self):
+        self._object_present = False
+        self._presence_lost_at = None
+        self._stop_effect_progress()
         total = self.total_leds_var.get()
         if total <= 0:
             return
@@ -713,20 +881,94 @@ class WledGui(tk.Tk):
         self._refresh_pending_arrays(total)
         self._animate_segment(total)
 
-    def _apply_segment(self):
+    def _start_object_presence(self):
+        self._presence_lost_at = None
+        if self._object_present:
+            return
+        self._object_present = True
+        self._effect_started_at = time.monotonic()
+        self._effect_side = "left" if self._object_position_percent <= 50.0 else "right"
+
+    def _apply_effect(self):
         total = self.total_leds_var.get()
         if total <= 0:
             return
+        if not self._object_present:
+            self._clear_segment_with_fade()
+            return
         self._ensure_led_levels_size(total)
-        lit = max(0, min(self.lit_count_var.get(), total))
-        pos = max(0, min(self.pos_var.get(), 100))
-        start = 0
-        if total > lit:
-            start = int(round((total - lit) * (pos / 100.0)))
-        stop = start + lit
-        self._target_lit = set(range(start, stop))
+        effect_mode = self.effect_mode_var.get()
+        elapsed = max(0.0, time.monotonic() - self._effect_started_at)
+        self._target_lit = self._build_effect_target(total, effect_mode, elapsed)
         self._refresh_pending_arrays(total)
         self._animate_segment(total)
+
+    def _schedule_effect_progress_if_needed(self):
+        self._stop_effect_progress()
+        if not self._object_present:
+            return
+        if self.effect_mode_var.get() == EFFECT_PARTIAL:
+            return
+        if self._effect_progress_complete():
+            return
+        self._effect_progress_after_id = self.after(ANIMATION_TICK_MS, self._effect_progress_tick)
+
+    def _effect_progress_tick(self):
+        self._effect_progress_after_id = None
+        if not self._object_present:
+            return
+        self._apply_effect()
+        if not self._effect_progress_complete():
+            self._effect_progress_after_id = self.after(ANIMATION_TICK_MS, self._effect_progress_tick)
+
+    def _stop_effect_progress(self):
+        if self._effect_progress_after_id is None:
+            return
+        try:
+            self.after_cancel(self._effect_progress_after_id)
+        except Exception:
+            pass
+        self._effect_progress_after_id = None
+
+    def _effect_progress_complete(self) -> bool:
+        elapsed = max(0.0, time.monotonic() - self._effect_started_at)
+        return elapsed >= (EFFECT_RAMP_MS / 1000.0)
+
+    def _build_effect_target(self, total: int, effect_mode: str, elapsed_sec: float) -> set[int]:
+        if total <= 0:
+            return set()
+
+        center_idx = self._position_to_led_index(total, self._object_position_percent)
+        if effect_mode == EFFECT_PARTIAL:
+            each_side = max(0, min(self.lit_count_var.get(), total))
+            start = max(0, center_idx - each_side)
+            stop = min(total - 1, center_idx + each_side)
+            return set(range(start, stop + 1))
+
+        progress = min(1.0, elapsed_sec / (EFFECT_RAMP_MS / 1000.0))
+        lit_count = max(1, min(total, int(round(total * progress))))
+        if lit_count >= total:
+            return set(range(total))
+
+        if effect_mode == EFFECT_FROM_SIDE:
+            if self._effect_side == "left":
+                start = total - lit_count
+                return set(range(start, total))
+            return set(range(0, lit_count))
+
+        if effect_mode == EFFECT_FROM_CENTER:
+            return set(_ordered_from_center(total)[:lit_count])
+
+        if effect_mode == EFFECT_TO_CENTER:
+            return set(_ordered_to_center(total)[:lit_count])
+
+        return set()
+
+    def _position_to_led_index(self, total: int, percent: float) -> int:
+        if total <= 1:
+            return 0
+        clamped = max(0.0, min(100.0, percent))
+        return int(round((total - 1) * (clamped / 100.0)))
 
     def _cancel_animation_jobs(self):
         if self._anim_after_id is not None:
@@ -867,8 +1109,32 @@ class WledGui(tk.Tk):
         if self._connected_ip:
             self._restart_source()
 
+    def _on_effect_mode_change(self, _event=None):
+        self.effect_mode_var.set(_effect_id_from_label(self.effect_display_var.get()))
+        self._update_source_controls()
+        self._persist_settings(silent=True)
+        if not self._connected_ip:
+            return
+        if self.source_mode_var.get() == SOURCE_MANUAL and self._is_manual_position_absent(float(self.pos_var.get())):
+            self._source_position_percent = None
+            self._update_counted_position()
+            if self._presence_lost_at is None:
+                self._presence_lost_at = time.monotonic()
+            return
+        self._effect_started_at = time.monotonic()
+        if self._source_position_percent is None and self.source_mode_var.get() == SOURCE_MANUAL:
+            self._source_position_percent = float(self.pos_var.get())
+        if self._source_position_percent is not None:
+            self._handle_new_position(self._source_position_percent)
+        else:
+            self._apply_effect()
+            self._schedule_effect_progress_if_needed()
+
     def _restart_source(self):
         self._stop_source()
+        self._object_present = False
+        self._presence_lost_at = None
+        self._source_position_percent = None
         source_mode = self.source_mode_var.get()
         self._set_all_source_status_idle()
         if source_mode in (SOURCE_HA_WS, SOURCE_MQTT):
@@ -876,10 +1142,19 @@ class WledGui(tk.Tk):
         self._active_source = build_source(source_mode, self._source_config_by_id(source_mode))
         self._active_source.start()
         if source_mode == SOURCE_MANUAL:
-            self._apply_segment()
+            manual_position = float(self.pos_var.get())
+            if self._is_manual_position_absent(manual_position):
+                self._source_position_percent = None
+                self._update_counted_position()
+                self._presence_lost_at = time.monotonic()
+            else:
+                self._handle_new_position(manual_position)
+        else:
+            self._update_counted_position()
 
     def _stop_source(self):
         active_mode = self.source_mode_var.get()
+        self._stop_effect_progress()
         if self._active_source is not None:
             try:
                 self._active_source.stop()
@@ -887,6 +1162,9 @@ class WledGui(tk.Tk):
                 pass
         if active_mode in (SOURCE_HA_WS, SOURCE_MQTT):
             self._set_source_status(active_mode, "Stopped", "info")
+            self._object_present = False
+            self._presence_lost_at = None
+            self._source_position_percent = None
         self._active_source = build_source(SOURCE_MANUAL, {})
 
     def _schedule_source_poll(self):
@@ -900,19 +1178,30 @@ class WledGui(tk.Tk):
     def _poll_source(self):
         if self._connected_ip and self._active_source is not None:
             update = self._active_source.poll()
+            now = time.monotonic()
             if update is not None:
                 mode = self.source_mode_var.get()
                 if mode in (SOURCE_HA_WS, SOURCE_MQTT):
                     self._set_source_values(mode, update.raw_value, update.numeric_value, update.position_percent)
                 if update.position_percent is not None:
                     self._apply_position_percent(update.position_percent)
+                elif mode in (SOURCE_HA_WS, SOURCE_MQTT) and not update.known:
+                    self._source_position_percent = None
+                    self._update_counted_position()
+                    if self._presence_lost_at is None:
+                        self._presence_lost_at = now
                 if update.deactivate_output:
-                    self._clear_segment_with_fade()
+                    if mode in (SOURCE_HA_WS, SOURCE_MQTT) and self._presence_lost_at is None:
+                        self._presence_lost_at = now
                 if update.message:
                     if mode in (SOURCE_HA_WS, SOURCE_MQTT):
                         self._set_source_status(mode, update.message, update.status_level)
                     if update.status_level == "error":
                         self.status_var.set(update.message)
+            mode = self.source_mode_var.get()
+            if mode in (SOURCE_HA_WS, SOURCE_MQTT) and self._presence_lost_at is not None:
+                if (now - self._presence_lost_at) * 1000.0 >= PRESENCE_RELEASE_MS:
+                    self._clear_segment_with_fade()
         self._source_poll_after_id = self.after(SOURCE_POLL_MS, self._poll_source)
 
     def _source_config_by_id(self, source_id: str) -> dict:
@@ -949,10 +1238,17 @@ class WledGui(tk.Tk):
             )
         return {
             "source_mode": self.source_mode_var.get(),
+            "leds_each_side": int(self.lit_count_var.get()),
             "lit_count": int(self.lit_count_var.get()),
+            "partial_leds_each_side": int(self.lit_count_var.get()),
+            "effect_mode": self.effect_mode_var.get(),
+            "position_offset_percent": int(self.position_offset_var.get()),
             "position_percent": int(self.pos_var.get()),
             "sources": all_sources,
         }
+
+    def _is_manual_position_absent(self, position: float) -> bool:
+        return position <= 0.0 or position >= 100.0
 
     def _persist_settings(self, silent=False):
         try:
@@ -963,6 +1259,9 @@ class WledGui(tk.Tk):
             self.status_var.set(f"Settings save failed: {exc}")
 
     def _on_close(self):
+        self.unbind_all("<MouseWheel>")
+        self.unbind_all("<Button-4>")
+        self.unbind_all("<Button-5>")
         if self._source_poll_after_id is not None:
             try:
                 self.after_cancel(self._source_poll_after_id)
@@ -995,6 +1294,44 @@ def _merge_source_configs(defaults: dict, loaded: dict) -> dict:
             continue
         merged[source_id] = _deep_merge_dict(merged[source_id], cfg)
     return merged
+
+
+def _effect_id_from_label(label: str) -> str:
+    for effect_id, effect_label in EFFECT_LABELS.items():
+        if effect_label == label:
+            return effect_id
+    if label in EFFECT_LABELS:
+        return label
+    return EFFECT_PARTIAL
+
+
+def _ordered_from_center(total: int) -> list[int]:
+    order = []
+    left = (total - 1) // 2
+    right = total // 2
+    step = 0
+    while len(order) < total:
+        l_idx = left - step
+        r_idx = right + step
+        if 0 <= l_idx < total:
+            order.append(l_idx)
+        if 0 <= r_idx < total and r_idx != l_idx:
+            order.append(r_idx)
+        step += 1
+    return order
+
+
+def _ordered_to_center(total: int) -> list[int]:
+    order = []
+    left = 0
+    right = total - 1
+    while left <= right:
+        order.append(left)
+        if right != left:
+            order.append(right)
+        left += 1
+        right -= 1
+    return order
 
 
 def _status_prefix(level: str) -> str:
